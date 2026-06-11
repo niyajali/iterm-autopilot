@@ -1,0 +1,16 @@
+{
+  "idle_seconds": 8,
+  "poll_seconds": 2,
+  "cooldown_seconds": 20,
+  "rule": "binary-only",
+  "send_format": "{n}\r",
+  "marker": "🤖",
+  "notify": true,
+  "tab_colors": true,
+  "armed_color": "#3fa34d",
+  "paused_color": "#e0a73a",
+  "destructive_words": [
+    "delete", "remove", "overwrite", "force", "reset",
+    "drop", "wipe", "rm ", "deploy", "push", "discard", "revert"
+  ]
+}
