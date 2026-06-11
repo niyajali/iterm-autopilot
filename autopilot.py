@@ -42,11 +42,14 @@ DEFAULTS = {
     "rule": "binary-only",        # binary-only | always-1 | press-last
     "send_format": "{n}\r",
     "marker": "🤖",
+    "all_marker": "⚡",           # title suffix shown when a tab also answers destructive prompts
     "notify": True,
     "debug": False,               # log what the daemon sees when an armed tab is idle
+    "answer_destructive": False,  # global: armed tabs answer destructive prompts too (per-tab ⌘⌥⇧A overrides)
     "tab_colors": True,
     "armed_color": "#3fa34d",     # green
     "paused_color": "#e0a73a",    # amber
+    "answer_all_color": "#c2502f",  # red — tab will press destructive prompts
     "destructive_words": [
         "delete", "remove", "overwrite", "force", "reset",
         "drop", "wipe", "rm ", "deploy", "push", "discard", "revert",
@@ -191,14 +194,28 @@ async def session_name(sess):
         return ""
 
 
-async def set_marker(sess, on, marker):
+def strip_markers(name, markers):
+    """Remove any leading autopilot markers (in any order) so we can rebuild the prefix."""
+    s = (name or "").strip()
+    while True:
+        for m in markers:
+            if m and s.startswith(m):
+                s = s[len(m):].strip()
+                break
+        else:
+            return s
+
+
+async def set_markers(sess, armed, eff_all, marker, all_marker):
+    """Title prefix reflects state: 🤖 when armed, ⚡ when the tab will answer
+    destructive prompts (eff_all). Idempotent — only renames when it differs."""
     try:
         name = await session_name(sess)
-        has = name.startswith(marker)
-        if on and not has:
-            await sess.async_set_name(f"{marker} {name}".strip())
-        elif not on and has:
-            await sess.async_set_name(name[len(marker):].strip())
+        bare = strip_markers(name, (marker, all_marker))
+        prefix = (marker if armed else "") + (all_marker if eff_all else "")
+        desired = (f"{prefix} {bare}".strip() if prefix else bare)
+        if desired != name:
+            await sess.async_set_name(desired)
     except Exception:
         pass
 
@@ -228,14 +245,26 @@ async def apply_tab_color(sess, hexcolor):
         pass
 
 
-async def toggle_session(app, session_id, marker):
+async def toggle_var(app, session_id, varname):
+    """Flip a per-session "on"/"off" user-var; returns the new value (None if no session)."""
     sess = app.get_session_by_id(session_id)
     if not sess:
-        return
-    cur = await sess.async_get_variable("user.autopilot")
+        return None
+    cur = await sess.async_get_variable(varname)
     newv = "off" if cur == "on" else "on"
-    await sess.async_set_variable("user.autopilot", newv)
-    await set_marker(sess, newv == "on", marker)
+    await sess.async_set_variable(varname, newv)
+    return newv
+
+
+async def toggle_session(app, session_id, marker):
+    """⌘⌥A — arm/disarm this tab."""
+    await toggle_var(app, session_id, "user.autopilot")
+    # The next daemon tick reconciles markers/colors; nothing else to do here.
+
+
+async def toggle_answer_all(app, session_id):
+    """⌘⌥⇧A — toggle this tab's 'answer destructive prompts too' override."""
+    return await toggle_var(app, session_id, "user.autopilot_all")
 
 
 # ─────────────────────────── the daemon ───────────────────────────
@@ -254,7 +283,9 @@ class Autopilot:
     async def tick(self):
         self.cfg = load_config()  # reload so knob/config edits take effect live
         paused = os.path.exists(PAUSE_PATH)
-        snapshot = {"paused": paused, "rule": self.cfg["rule"], "armed": []}
+        glob_all = bool(self.cfg.get("answer_destructive"))
+        snapshot = {"paused": paused, "rule": self.cfg["rule"],
+                    "answer_destructive": glob_all, "armed": []}
         now = time.time()
         for sess in all_sessions(self.app):
             sid = sess.session_id
@@ -262,29 +293,42 @@ class Autopilot:
                 armed = (await sess.async_get_variable("user.autopilot")) == "on"
             except Exception:
                 continue
-            await set_marker(sess, armed, self.cfg["marker"])
-            await self.reconcile_color(sess, armed, paused)
+            try:
+                per_tab_all = (await sess.async_get_variable("user.autopilot_all")) == "on"
+            except Exception:
+                per_tab_all = False
+            # Effective: this tab will answer destructive prompts if its own override is
+            # set, OR it's armed and the global flag is on.
+            eff_all = per_tab_all or (armed and glob_all)
+            await set_markers(sess, armed, eff_all, self.cfg["marker"], self.cfg["all_marker"])
+            await self.reconcile_color(sess, armed, paused, eff_all)
             if not armed:
                 self.s.pop(sid, None)
                 continue
-            snapshot["armed"].append({"id": sid, "name": await session_name(sess)})
+            snapshot["armed"].append(
+                {"id": sid, "name": await session_name(sess), "all": eff_all})
             if not paused:
-                await self.evaluate(sess, now)
+                await self.evaluate(sess, now, eff_all)
         self.write_state(snapshot)
         self.write_dashboard(snapshot)
 
-    async def reconcile_color(self, sess, armed, paused):
+    async def reconcile_color(self, sess, armed, paused, eff_all):
         if not self.cfg.get("tab_colors", True):
             return
         sid = sess.session_id
         desired = None
         if armed:
-            desired = self.cfg["paused_color"] if paused else self.cfg["armed_color"]
+            if paused:
+                desired = self.cfg["paused_color"]
+            elif eff_all:
+                desired = self.cfg.get("answer_all_color", self.cfg["armed_color"])
+            else:
+                desired = self.cfg["armed_color"]
         if self.colors.get(sid) != desired:
             await apply_tab_color(sess, desired)
             self.colors[sid] = desired
 
-    async def evaluate(self, sess, now):
+    async def evaluate(self, sess, now, eff_all):
         sid = sess.session_id
         st = self.st(sid)
         try:
@@ -331,7 +375,8 @@ class Autopilot:
             st["handled"] = h
             log(f"LEAVE   ({count} opts) [{q}]  sid={sid[:8]}")
             return
-        if is_destructive(text, self.cfg["destructive_words"]):
+        destructive = is_destructive(text, self.cfg["destructive_words"])
+        if destructive and not eff_all:
             st["handled"] = h
             log(f"SKIP-destructive ({count} opts) [{q}]  sid={sid[:8]}")
             await notify(self.cfg, "Autopilot needs you",
@@ -346,8 +391,10 @@ class Autopilot:
             return
         st["handled"] = h
         st["cooldown_until"] = now + self.cfg["cooldown_seconds"]
-        log(f"PRESS {choice} ({count} opts) [{q}]  sid={sid[:8]}")
-        await notify(self.cfg, "Autopilot answered", f"Pressed {choice}: {q}")
+        tag = "PRESS⚡" if destructive else "PRESS "  # ⚡ = answered a destructive prompt
+        log(f"{tag} {choice} ({count} opts) [{q}]  sid={sid[:8]}")
+        verb = "Pressed (destructive!)" if destructive else "Pressed"
+        await notify(self.cfg, "Autopilot answered", f"{verb} {choice}: {q}")
 
     def write_state(self, snapshot):
         try:
@@ -359,11 +406,14 @@ class Autopilot:
     def write_dashboard(self, snapshot):
         try:
             rows = "".join(
-                f"<li>🤖 {(a['name'] or a['id'][:8])}</li>" for a in snapshot["armed"]
+                f"<li>🤖{'⚡' if a.get('all') else ''} {(a['name'] or a['id'][:8])}</li>"
+                for a in snapshot["armed"]
             ) or "<li class=dim>(no armed tabs)</li>"
             logs = "".join(f"<div class=log>{l.strip()}</div>"
                            for l in recent_log(10)) or "<div class=dim>no actions yet</div>"
             status = "⏸ PAUSED" if snapshot["paused"] else "● active"
+            if snapshot.get("answer_destructive"):
+                status += " · ⚡all"
             html = f"""<!doctype html><meta charset=utf-8>
 <meta http-equiv=refresh content=2>
 <style>
@@ -425,6 +475,8 @@ def sync_knobs_to_config(knobs):
             pass
     if "notify" in knobs:
         updates["notify"] = bool(knobs["notify"])
+    if "answer_destructive" in knobs:
+        updates["answer_destructive"] = bool(knobs["answer_destructive"])
     for key in ("armed_color", "paused_color"):
         hx = _color_knob_to_hex(knobs.get(key))
         if hx:
@@ -442,6 +494,8 @@ async def register_statusbar(connection, app, cfg):
         iterm2.PositiveFloatingPointKnob("Idle seconds", cfg["idle_seconds"],
                                          "idle_seconds"),
         iterm2.CheckboxKnob("Notify on action", cfg["notify"], "notify"),
+        iterm2.CheckboxKnob("Answer destructive prompts (all armed tabs)",
+                            cfg["answer_destructive"], "answer_destructive"),
         iterm2.ColorKnob("Armed tab color",
                          hex_to_color(cfg["armed_color"]), "armed_color"),
         iterm2.ColorKnob("Paused tab color",
@@ -457,14 +511,19 @@ async def register_statusbar(connection, app, cfg):
     )
 
     @iterm2.StatusBarRPC
-    async def coro(knobs, arm=iterm2.Reference("user.autopilot?")):
+    async def coro(knobs, arm=iterm2.Reference("user.autopilot?"),
+                   allv=iterm2.Reference("user.autopilot_all?")):
         try:
             sync_knobs_to_config(knobs)
         except Exception:
             pass
         if os.path.exists(PAUSE_PATH):
             return "⏸ paused"
-        return "🤖 ON" if arm == "on" else "· off"
+        if arm == "on":
+            eff_all = (allv == "on") or bool(load_config().get("answer_destructive"))
+            return "🤖⚡ ON" if eff_all else "🤖 ON"
+        # ⚡ even when not armed, if this tab's own override is set (honest signal).
+        return "⚡ off" if allv == "on" else "· off"
 
     async def onclick(session_id):
         await toggle_session(app, session_id, cfg["marker"])
@@ -528,6 +587,18 @@ async def main(connection):
         log("registered hotkey RPC")
     except Exception as e:
         log(f"RPC register failed: {e}")
+
+    # Hotkey: ⌘⌥⇧A → Invoke Script Function → autopilot_toggle_all(session_id: id)
+    # Per-tab override: make THIS tab answer destructive prompts too.
+    @iterm2.RPC
+    async def autopilot_toggle_all(session_id):
+        newv = await toggle_answer_all(app, session_id)
+        log(f"answer-all {newv} sid={(session_id or '')[:8]}")
+    try:
+        await autopilot_toggle_all.async_register(connection)
+        log("registered answer-all hotkey RPC")
+    except Exception as e:
+        log(f"answer-all RPC register failed: {e}")
 
     # Status bar component (settings knobs + click-to-toggle) — non-fatal.
     try:

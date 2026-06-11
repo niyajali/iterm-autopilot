@@ -22,13 +22,19 @@ leave alone keep waiting for a real human.
   - `press-last`: press the last option.
 - **Destructive 2-option prompts are skipped** (left for you) — any prompt whose text
   contains `delete`, `remove`, `overwrite`, `force`, `push`, `reset`, … (configurable).
+  - **Answer-all (⚡)** overrides that skip: turn it on **per tab** (⌘⌥⇧A / `autopilot all on`)
+    or **globally** (`"answer_destructive": true`) and the tab will answer destructive
+    prompts too. Such tabs show a ⚡ marker and turn **red** — a deliberate "this tab will
+    press dangerous prompts" warning.
 
 ## Features
 
 | Feature | How |
 |---|---|
 | Arm/disarm any tab, live | `⌘⌥A` hotkey **or** `autopilot on` / `autopilot off` |
-| Visual marker | armed tabs get a `🤖` title prefix |
+| Answer-all per tab (⚡) | `⌘⌥⇧A` hotkey **or** `autopilot all on` / `autopilot all off` — this tab answers destructive prompts too |
+| Answer-all globally | `"answer_destructive": true` (or the status-bar checkbox) — applies to every armed tab |
+| Visual marker | armed tabs get a `🤖` title prefix; answer-all tabs add `⚡` and turn red |
 | Master pause (panic button) | `autopilot pause` / `autopilot resume` — freezes all tabs, keeps them armed |
 | Action log | every press/skip appended to `~/.config/iterm-autopilot/actions.log` (`autopilot log`) |
 | macOS notification | on each auto-answer and each destructive skip (`"notify": false` to disable) |
@@ -83,11 +89,24 @@ iTerm2 → **Settings → Keys → Key Bindings → `+`**
 Now ⌘⌥A toggles the focused tab. (The function is registered by the running daemon, so
 the daemon must be loaded first — restart iTerm after install.)
 
+### Answer-all hotkey (⌘⌥⇧A, optional)
+
+Bind a second shortcut the same way to toggle the per-tab **answer-all** override:
+
+- **Keyboard Shortcut:** ⌘⌥⇧A
+- **Action:** `Invoke Script Function`
+- **Function call:** `autopilot_toggle_all(session_id: id)`
+
+A tab with answer-all on (⚡, red) answers destructive prompts too — use it on tabs where
+you trust the agent to proceed unattended.
+
 ## Usage
 
 ```bash
 autopilot on        # arm this tab
 autopilot off       # disarm this tab
+autopilot all on    # this tab also answers DESTRUCTIVE prompts (⚡) — or ⌘⌥⇧A
+autopilot all off   # back to skipping destructive prompts
 autopilot status    # this tab + global state
 autopilot list      # all armed tabs
 autopilot pause     # freeze everything (panic), keeps tabs armed
@@ -114,7 +133,8 @@ A `🤖 Autopilot` status-bar item that:
 - **shows this tab's state** — `🤖 ON` / `· off` / `⏸ paused`,
 - **click toggles** arming for the tab (a third toggle, alongside ⌘⌥A and the CLI),
 - exposes **knobs** that act as a settings panel inside iTerm's own *Configure
-  Component* dialog: **rule**, **idle seconds**, **notify**, **armed/paused colors**.
+  Component* dialog: **rule**, **idle seconds**, **notify**, **answer destructive
+  (all tabs)**, **armed/paused colors**.
   Changing a knob writes back to `config.json`, so it drives the daemon live.
 
 Enable it once: **Settings → Profiles → Session → Status Bar Enabled →
@@ -142,8 +162,11 @@ Edit `~/.config/iterm-autopilot/config.json` (restart iTerm to reload):
 | `rule` | `binary-only` | `binary-only` \| `always-1` \| `press-last` |
 | `send_format` | `"{n}\r"` | keys sent for option *n* (digit + Enter) |
 | `marker` | `🤖` | armed-tab title prefix |
+| `all_marker` | `⚡` | title marker added when a tab also answers destructive prompts |
 | `notify` | `true` | macOS notifications |
-| `destructive_words` | see file | 2-option prompts containing any of these are skipped |
+| `answer_destructive` | `false` | global: armed tabs answer destructive prompts too (per-tab ⌘⌥⇧A overrides) |
+| `answer_all_color` | `#c2502f` | tab color for answer-all tabs (red warning) |
+| `destructive_words` | see file | prompts containing any of these are skipped unless answer-all is on |
 
 ### Tuning `send_format`
 
@@ -158,7 +181,8 @@ v1. Test on one tab before trusting it broadly.
   don't trigger it.
 - Each prompt is handled **once** (deduped by screen hash) and a **cooldown** prevents
   rapid re-fire.
-- **Destructive** binary prompts are escalated to you, not answered.
+- **Destructive** prompts are escalated to you, not answered — **unless** you opt a tab
+  into answer-all (⚡/red), which is explicit and per-tab by design.
 - Honest caveat: any auto-answer can occasionally make a wrong call without you watching.
   Keep work that genuinely needs your judgment in **unarmed** tabs.
 
@@ -180,7 +204,7 @@ Open **Scripts → Manage → Console** (select `autopilot`) and check
 |---|---|
 | Nothing happens at all | Daemon not running — Console should show `daemon started`. Reload via **Console → Restart (↻)** or restart iTerm. The Python runtime must be downloaded (Scripts → Manage → New Python Script triggers it). |
 | Edited a `.py` but no change | Code changes need a **daemon reload**; only `config.json` edits apply live (the daemon reloads config each tick). |
-| Armed (🤖) but never presses | Set `"debug": true` in `config.json` and reproduce — the log dumps what it sees. Common causes: the prompt has **3+ options** (`binary-only` leaves those — switch `rule` to `always-1`), or the prompt text matched a **destructive word** (logged as `SKIP-destructive`). |
+| Armed (🤖) but never presses | Set `"debug": true` in `config.json` and reproduce — the log dumps what it sees. Common causes: the prompt has **3+ options** (`binary-only` leaves those — switch `rule` to `always-1`), or the prompt text matched a **destructive word** (logged as `SKIP-destructive` — turn on answer-all with ⌘⌥⇧A / `autopilot all on` to answer those too). |
 | Types the number but doesn't confirm | Tune `send_format`: `"{n}\r"` (digit+Enter, default) vs `"\r"` (Enter only). |
 | Too slow / too fast | Adjust `idle_seconds` (wait after the screen settles) and `poll_seconds`. |
 | Status bar / toolbelt missing | Non-fatal registration — check the log for `… register failed`. Status bar must be dragged in via *Configure Status Bar*; toolbelt via View → Toolbelt. |

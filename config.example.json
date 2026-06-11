@@ -5,10 +5,13 @@
   "rule": "binary-only",
   "send_format": "{n}\r",
   "marker": "🤖",
+  "all_marker": "⚡",
   "notify": true,
+  "answer_destructive": false,
   "tab_colors": true,
   "armed_color": "#3fa34d",
   "paused_color": "#e0a73a",
+  "answer_all_color": "#c2502f",
   "destructive_words": [
     "delete", "remove", "overwrite", "force", "reset",
     "drop", "wipe", "rm ", "deploy", "push", "discard", "revert"

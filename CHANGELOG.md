@@ -3,6 +3,21 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions use [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Answer-all override (⚡)** — opt a tab into answering *destructive* prompts too,
+  bypassing the `destructive_words` skip:
+  - **Per tab:** `⌘⌥⇧A` hotkey (`autopilot_toggle_all` RPC, toggles the new
+    `user.autopilot_all` session var) or `autopilot all on` / `autopilot all off` CLI.
+  - **Globally:** `"answer_destructive": true` in config, or the new status-bar checkbox.
+  - Effective state = per-tab override **or** (armed **and** global flag).
+- **Visual signal** — answer-all tabs get a `⚡` title marker (`all_marker`) and turn red
+  (`answer_all_color`, default `#c2502f`); shown in the status bar, toolbelt dashboard,
+  and `autopilot status` / `autopilot list`.
+- Action log now distinguishes destructive auto-answers as `PRESS⚡` and notifies with
+  "(destructive!)".
+
 ## [0.1.0] — 2026-06-12
 
 Initial release.

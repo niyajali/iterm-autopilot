@@ -85,7 +85,9 @@ fi
 
 say ""
 say "Finish up:"
-say "  • Hotkey: iTerm2 → Settings → Keys → Key Bindings → +"
-say "      Action 'Invoke Script Function', value: autopilot_toggle(session_id: id)"
+say "  • Hotkey (arm/disarm): iTerm2 → Settings → Keys → Key Bindings → +"
+say "      ⌘⌥A  → Action 'Invoke Script Function', value: autopilot_toggle(session_id: id)"
+say "  • Hotkey (answer-all ⚡, optional): bind another shortcut, e.g."
+say "      ⌘⌥⇧A → Action 'Invoke Script Function', value: autopilot_toggle_all(session_id: id)"
 say "  • Restart iTerm2 (loads the AutoLaunch daemon)."
-say "  • Then in any tab:  autopilot on   (or ⌘⌥A)"
+say "  • Then in any tab:  autopilot on   (or ⌘⌥A)   ·   autopilot all on   (or ⌘⌥⇧A) for ⚡"
