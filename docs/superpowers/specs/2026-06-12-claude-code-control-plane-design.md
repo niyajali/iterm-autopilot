@@ -385,22 +385,23 @@ of escalated tools are captured by the PostToolUse learn hook (§L).
 
 ## Phasing (the implementation plan will detail this)
 
-1. **Phase 1 — foundation:** extract `autopilot_core.py`, add `validate_config`,
-   `detect_tools`/`project_tools`/`match_policy`/`looks_like_cc_permission`, wire tests + CI.
-   Daemon behavior unchanged; safety net + pure logic established.
+1. **Phase 1 — foundation + auto-switch:** extract `autopilot_core.py`, add `validate_config`,
+   `detect_tools`/`project_tools`/`match_policy`/`looks_like_cc_permission`, wire tests + CI;
+   **plus auto-switch-on-skip** (`focus_on_skip`) — when the keystroke layer hits a
+   `LEAVE`/`SKIP` and you're on a different tab, select that tab + request attention. (Only
+   needs the existing daemon + a focused-session check, so it lands early as a quick daily win.)
 2. **Phase 2 — semantic layer (headline):** `state.json` v2, the `cc_autopilot.py` PreToolUse
    hook with tool/project-aware allow-list, **layer coordination**, runaway guard, dry-run
    plumbing, installer opt-in wiring (PreToolUse + PostToolUse).
 3. **Phase 3 — settings panel:** HTTP routes (+ `/rescan`, `/learn`, `/activate`) + nonce +
    interactive webview page (Global · Presets · Tabs · Detected tools · Pending approvals ·
    CC rules · Log).
-4. **Phase 4 — attention & polish:** attention routing (auto-switch, badge, ⌘⌥J, sound,
-   terminal-notifier), `cc_learn.py` learn-on-approve, per-tab rule/timing overrides, presets
-   with daily build tools, new CLI subcommands/hotkeys, docs (README/DESIGN/CHANGELOG),
-   uninstall coverage.
+4. **Phase 4 — attention center & polish:** the rest of attention routing (pending-count badge,
+   ⌘⌥J jump hotkey, sound on destructive, terminal-notifier click-to-activate), `cc_learn.py`
+   learn-on-approve, per-tab rule/timing overrides, presets with daily build tools, new CLI
+   subcommands/hotkeys, docs (README/DESIGN/CHANGELOG), uninstall coverage.
 
-Each phase is independently shippable. (Attention routing's auto-switch is small and could be
-pulled earlier if you want it first.)
+Each phase is independently shippable.
 
 ## Defaults (new/changed)
 
