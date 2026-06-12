@@ -77,3 +77,31 @@ One shared piece of state ties everything together: the iTerm **session user-var
 
 Per-tab custom rules, auto-answering permission prompts vs questions differently,
 free-text answers, arrow-key navigation prompts, Linux/non-iTerm terminals.
+
+## v0.2 — Claude Code control plane
+
+v0.2 turns the daemon into a **hands-off Claude Code control plane**: two layers, one
+brain, both gated by the same per-tab arming (`user.autopilot`) via the shared
+`state.json`.
+
+- **Keystroke layer** (v0.1, unchanged) — still presses options on idle `1..N` pickers,
+  including `AskUserQuestion` (which has no hook).
+- **Semantic layer** (new) — a Claude Code **`PreToolUse` hook** auto-approves tool calls
+  by real tool name + args (allow / deny / ask, deny wins), allowlist-first by default
+  with auto-detected dev tools + per-project scripts; a **`PostToolUse` hook** records
+  *learn-on-approve* candidates. When the hook is installed, the keystroke layer **defers**
+  Claude permission prompts to it.
+
+Supporting pieces: presets (`conservative`/`aggressive`/`yolo`), a runaway guard, global +
+per-tab dry-run, an interactive nonce-protected toolbelt panel, attention routing
+(focus-on-skip, a per-tab needs-attention badge, `⌘⌥J` jump-to-next), and opt-in hook
+install (`ITERM_AUTOPILOT_INSTALL_HOOK=1`). The pure logic lives in stdlib-only
+`autopilot_core.py` and is unit-tested.
+
+The architecture above (per-tab arming, decision flow, safety floors) all still applies;
+the semantic layer is an *additional* gate in front of Claude's own permission prompts,
+not a replacement for it.
+
+**Full design + rationale:**
+[`docs/superpowers/specs/2026-06-12-claude-code-control-plane-design.md`](docs/superpowers/specs/2026-06-12-claude-code-control-plane-design.md)
+(see §J attention, §L learn, plus presets/CLI/docs).
