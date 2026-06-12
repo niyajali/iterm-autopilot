@@ -403,6 +403,24 @@ of escalated tools are captured by the PostToolUse learn hook (§L).
 
 Each phase is independently shippable.
 
+## Phase 1 review carry-overs (address in Phase 2)
+
+From the final holistic review of the Phase 1 implementation:
+
+- **Centralize the destructive-verb skip list.** `project_tools` now filters
+  `_SKIP_TARGETS` for both Makefile targets and `package.json` scripts; before the hook
+  consumes `detect_tools`/`project_tools`, factor the skip list into one shared filter all
+  manifest parsers use.
+- **Document the `git add */commit *` convenience.** They are in the conservative allow-set
+  by design (non-destructive to the tree, unlike `reset --hard`/`clean -fdx`/`push -f` which
+  are deliberately excluded). State this tradeoff explicitly in the Phase 2 spec.
+- **`validate_config` round-trip test.** When Phase 2 routes `load_config` through
+  `validate_config`, add a test that the daemon's real `DEFAULTS` (colors, `destructive_words`
+  list, `focus_on_skip`, etc.) validate cleanly.
+- **Verify `async_activate` kwargs.** Confirm `async_activate(select_tab=…,
+  order_window_front=…)` against the installed iterm2 version and remove the NOTE in
+  `focus_session`.
+
 ## Defaults (new/changed)
 
 - `cc_policy.posture = allowlist-first`.
