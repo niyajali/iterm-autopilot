@@ -27,6 +27,9 @@ for dir in "$(detect_appsupport)/Scripts/AutoLaunch" \
   if [ -e "$dir/autopilot.py" ] || [ -L "$dir/autopilot.py" ]; then
     rm -f "$dir/autopilot.py" && { echo "✓ removed $dir/autopilot.py"; removed=1; }
   fi
+  if [ -e "$dir/autopilot_core.py" ] || [ -L "$dir/autopilot_core.py" ]; then
+    rm -f "$dir/autopilot_core.py" && { echo "✓ removed $dir/autopilot_core.py"; removed=1; }
+  fi
 done
 [ "$removed" = 1 ] || echo "· no AutoLaunch daemon link found"
 

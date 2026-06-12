@@ -61,6 +61,8 @@ fi
 mkdir -p "$AUTOLAUNCH" "$CFG"
 ln -sf "$SRC/autopilot.py" "$AUTOLAUNCH/autopilot.py"
 ok "daemon → $AUTOLAUNCH/autopilot.py"
+ln -sf "$SRC/autopilot_core.py" "$AUTOLAUNCH/autopilot_core.py"
+ok "core   → $AUTOLAUNCH/autopilot_core.py"
 
 # 3) Seed config (never clobber an existing one).
 [ -f "$CFG/config.json" ] || cp "$SRC/config.example.json" "$CFG/config.json"

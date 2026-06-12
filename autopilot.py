@@ -20,10 +20,14 @@ Runs as an iTerm2 AutoLaunch script (iTerm's bundled Python provides `iterm2`).
 import asyncio
 import json
 import os
-import re
 import time
 
 import iterm2
+
+from autopilot_core import (
+    OPTION_RE, DECO, find_options, decide, extract_question, is_destructive,
+    strip_markers, hex_to_rgb, _color_knob_to_hex,
+)
 
 CONFIG_DIR = os.path.expanduser("~/.config/iterm-autopilot")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
@@ -56,10 +60,6 @@ DEFAULTS = {
     ],
 }
 
-OPTION_RE = re.compile(r"^[\s│┃|>❯›❭*\-]*(\d+)[.)]\s+\S")
-DECO = " \t│┃|>❯›❭*-"
-
-
 # ───────────────────────────── config ─────────────────────────────
 def load_config():
     cfg = dict(DEFAULTS)
@@ -83,66 +83,6 @@ def save_config_merge(updates):
             json.dump(keep, f, indent=2)
     except Exception as e:
         print(f"[autopilot] could not write config: {e}")
-
-
-# ───────────────────────── prompt detection ───────────────────────
-def find_options(lines):
-    """Find the option block as the LAST `1.` followed by `2.`, `3.`, … scanning
-    downward (allowing one blank line between). Anchoring on the last `1.` ignores
-    stray numbered text in a command/preview shown ABOVE the prompt (Claude Code
-    bash-permission prompts render the command first, then the options)."""
-    one_idx = None
-    for i, l in enumerate(lines):
-        m = OPTION_RE.match(l)
-        if m and int(m.group(1)) == 1:
-            one_idx = i
-    if one_idx is None:
-        return None
-    block = [(one_idx, 1)]
-    expected = 2
-    blanks = 0
-    j = one_idx + 1
-    while j < len(lines):
-        m = OPTION_RE.match(lines[j])
-        if m and int(m.group(1)) == expected:
-            block.append((j, expected))
-            expected += 1
-            blanks = 0
-        elif lines[j].strip() == "":
-            blanks += 1
-            if blanks > 1:
-                break
-        else:
-            break
-        j += 1
-    return block
-
-
-def decide(num_options, rule):
-    if rule == "always-1":
-        return 1
-    if rule == "press-last":
-        return num_options
-    return 1 if num_options == 2 else None  # binary-only
-
-
-def extract_question(lines, first_opt_idx):
-    out = []
-    for i in range(first_opt_idx - 1, -1, -1):
-        s = lines[i].strip(DECO).strip()
-        if not s:
-            if out:
-                break
-            continue
-        out.append(s)
-        if len(out) >= 2:
-            break
-    return " ".join(reversed(out))[:200]
-
-
-def is_destructive(text, words):
-    t = text.lower()
-    return any(w in t for w in words)
 
 
 # ───────────────────────────── helpers ────────────────────────────
@@ -194,18 +134,6 @@ async def session_name(sess):
         return ""
 
 
-def strip_markers(name, markers):
-    """Remove any leading autopilot markers (in any order) so we can rebuild the prefix."""
-    s = (name or "").strip()
-    while True:
-        for m in markers:
-            if m and s.startswith(m):
-                s = s[len(m):].strip()
-                break
-        else:
-            return s
-
-
 async def set_markers(sess, armed, eff_all, marker, all_marker):
     """Title prefix reflects state: 🤖 when armed, ⚡ when the tab will answer
     destructive prompts (eff_all). Idempotent — only renames when it differs."""
@@ -221,13 +149,8 @@ async def set_markers(sess, armed, eff_all, marker, all_marker):
 
 
 def hex_to_color(h):
-    h = (h or "").lstrip("#")
-    if len(h) != 6:
-        return None
-    try:
-        return iterm2.Color(int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
-    except Exception:
-        return None
+    rgb = hex_to_rgb(h)
+    return iterm2.Color(*rgb) if rgb else None
 
 
 async def apply_tab_color(sess, hexcolor):
@@ -434,33 +357,6 @@ class Autopilot:
 
 # ──────────────────── status-bar knob value mapping ───────────────
 _knob_cache = {}
-
-
-def _color_knob_to_hex(v):
-    """ColorKnob payload format isn't firmly documented — handle the likely
-    shapes defensively and fall back to None (keeps config value) on anything odd."""
-    try:
-        if v is None:
-            return None
-        if isinstance(v, str):
-            return v if v.startswith("#") else "#" + v
-        if isinstance(v, dict):
-            # iTerm color dicts use 0..1 float components.
-            def comp(*keys):
-                for k in keys:
-                    if k in v:
-                        return v[k]
-                return None
-            r = comp("Red Component", "red", "r")
-            g = comp("Green Component", "green", "g")
-            b = comp("Blue Component", "blue", "b")
-            if None in (r, g, b):
-                return None
-            scale = 255 if max(r, g, b) <= 1.0 else 1
-            return "#%02x%02x%02x" % (int(r * scale), int(g * scale), int(b * scale))
-    except Exception:
-        pass
-    return None
 
 
 def sync_knobs_to_config(knobs):
