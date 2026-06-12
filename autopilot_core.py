@@ -281,3 +281,52 @@ def looks_like_cc_permission(lines):
     answer). Conservative — tuned so false positives defer to the hook/human."""
     text = "\n".join(lines).lower()
     return any(tell in text for tell in _CC_PERMISSION_TELLS)
+
+
+# ── config validation + presets ───────────────────────────────────
+_VALID_RULES = ("binary-only", "always-1", "press-last")
+
+
+def validate_config(cfg, defaults):
+    """Return (clean_cfg, errors[]). Unknown keys and type mismatches are reported and
+    dropped (default kept); an invalid `rule` falls back to the default."""
+    errors = []
+    clean = dict(defaults)
+    for k, v in cfg.items():
+        if k not in defaults:
+            errors.append(f"unknown key: {k}")
+            continue
+        dv = defaults[k]
+        if isinstance(dv, bool) and not isinstance(v, bool):
+            errors.append(f"{k} must be a boolean")
+            continue
+        if isinstance(dv, (int, float)) and not isinstance(dv, bool) \
+                and not isinstance(v, (int, float)):
+            errors.append(f"{k} must be a number")
+            continue
+        clean[k] = v
+    if "rule" in clean and clean["rule"] not in _VALID_RULES:
+        errors.append("rule must be one of " + "|".join(_VALID_RULES))
+        clean["rule"] = defaults.get("rule", "binary-only")
+    return clean, errors
+
+
+PRESETS = {
+    "conservative": {
+        "rule": "binary-only", "answer_destructive": False,
+        "cc_policy": {"posture": "allowlist-first"},
+    },
+    "aggressive": {
+        "rule": "always-1", "answer_destructive": False,
+        "cc_policy": {"posture": "allowlist-first"},
+    },
+    "yolo": {
+        "rule": "always-1", "answer_destructive": True,
+        "cc_policy": {"posture": "denylist-first"},
+    },
+}
+
+
+def apply_preset(name):
+    """Return a config-updates dict for a named preset, or {} if unknown."""
+    return dict(PRESETS.get(name, {}))
