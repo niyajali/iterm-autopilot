@@ -25,16 +25,30 @@ import time
 import iterm2
 
 from autopilot_core import (
-    find_options, decide, extract_question, is_destructive,
-    strip_markers, hex_to_rgb, _color_knob_to_hex, should_focus,
+    _color_knob_to_hex,
+    decide,
+    detect_tools,
+    extract_question,
+    find_options,
+    hex_to_rgb,
+    is_destructive,
+    looks_like_cc_permission,
+    should_focus,
+    strip_markers,
+    validate_config,
 )
 
-CONFIG_DIR = os.path.expanduser("~/.config/iterm-autopilot")
+CONFIG_DIR = os.environ.get("ITERM_AUTOPILOT_DIR") or os.path.expanduser("~/.config/iterm-autopilot")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 LOG_PATH = os.path.join(CONFIG_DIR, "actions.log")
 STATE_PATH = os.path.join(CONFIG_DIR, "state.json")
 PAUSE_PATH = os.path.join(CONFIG_DIR, "paused")
 DASHBOARD_PATH = os.path.join(CONFIG_DIR, "dashboard.html")
+LEARN_PATH = os.path.join(CONFIG_DIR, "learn.json")
+
+# Mirrors autopilot_core._VALID_RULES; used to validate per-tab rule overrides
+# without importing a private name (keeps the import block stable).
+_VALID_RULES = ("binary-only", "always-1", "press-last")
 
 SB_IDENTIFIER = "com.iterm-autopilot.statusbar"
 TOOL_IDENTIFIER = "com.iterm-autopilot.toolbelt"
@@ -59,10 +73,39 @@ DEFAULTS = {
         "delete", "remove", "overwrite", "force", "reset",
         "drop", "wipe", "rm ", "deploy", "push", "discard", "revert",
     ],
+    # ── Phase 2: semantic Claude Code control plane ──
+    "dry_run": False,
+    "preset": "conservative",
+    "cc_hook_enabled": False,
+    "sound_on_destructive": True,
+    "runaway_max_per_min": 30,
+    "cc_policy": {
+        "posture": "allowlist-first",
+        "allow": [
+            "Bash(git status)", "Bash(git diff)", "Bash(git log *)",
+            "Bash(git add *)", "Bash(git commit *)", "Bash(ls *)",
+            "Bash(cat *)", "Read(./**)", "Edit(./src/**)",
+        ],
+        "deny": [
+            "Bash(sudo *)", "Bash(rm -rf *)", "Bash(git push *)",
+            "Bash(curl *)", "Bash(wget *)", "Read(.env)",
+            "Read(~/.ssh/**)", "Edit(.env)",
+        ],
+        "ask": [],
+    },
 }
 
 # ───────────────────────────── config ─────────────────────────────
+# Populated by load_config() via validate_config; tick() reads it for the
+# state.json snapshot. Stays empty when the config is clean.
+_CONFIG_ERRORS = []
+
+
 def load_config():
+    """Return the merged config (file over DEFAULTS). Validation errors do NOT drop
+    keys here — we keep the merged dict so existing callers are unaffected — but they
+    are recorded in the module global _CONFIG_ERRORS for tick()/the panel to surface."""
+    global _CONFIG_ERRORS
     cfg = dict(DEFAULTS)
     try:
         with open(CONFIG_PATH) as f:
@@ -71,6 +114,11 @@ def load_config():
         pass
     except Exception as e:
         print(f"[autopilot] bad config, using defaults: {e}")
+    try:
+        _clean, errors = validate_config(cfg, DEFAULTS)
+        _CONFIG_ERRORS = errors
+    except Exception:
+        _CONFIG_ERRORS = []
     return cfg
 
 
@@ -100,6 +148,16 @@ def recent_log(n=8):
     try:
         with open(LOG_PATH) as f:
             return f.readlines()[-n:]
+    except Exception:
+        return []
+
+
+def read_learn_candidates():
+    """Read the PostToolUse learn hook's allow-list candidates (default [])."""
+    try:
+        with open(LEARN_PATH) as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
     except Exception:
         return []
 
@@ -208,6 +266,12 @@ class Autopilot:
         self.cfg = load_config()
         self.s = {}        # session_id -> idle/cooldown runtime state
         self.colors = {}   # session_id -> last applied tab color (or None)
+        # Probe PATH once at startup for installed dev tools → safe allow patterns.
+        # (Panel "rescan" can refresh this later; cheap enough to do here.)
+        try:
+            self.detected = detect_tools()
+        except Exception:
+            self.detected = {}
 
     def st(self, sid):
         return self.s.setdefault(sid, {
@@ -218,8 +282,31 @@ class Autopilot:
         self.cfg = load_config()  # reload so knob/config edits take effect live
         paused = os.path.exists(PAUSE_PATH)
         glob_all = bool(self.cfg.get("answer_destructive"))
-        snapshot = {"paused": paused, "rule": self.cfg["rule"],
-                    "answer_destructive": glob_all, "armed": []}
+        glob_rule = self.cfg["rule"]
+        # v2 state.json (the shared bus for the CC hook + CLI + panel).
+        global_block = {
+            "rule": glob_rule,
+            "idle_seconds": self.cfg["idle_seconds"],
+            "poll_seconds": self.cfg["poll_seconds"],
+            "cooldown_seconds": self.cfg["cooldown_seconds"],
+            "answer_destructive": glob_all,
+            "dry_run": bool(self.cfg.get("dry_run")),
+            "preset": self.cfg.get("preset", "conservative"),
+            "cc_hook_enabled": bool(self.cfg.get("cc_hook_enabled")),
+            "focus_on_skip": bool(self.cfg.get("focus_on_skip", True)),
+            "sound_on_destructive": bool(self.cfg.get("sound_on_destructive", True)),
+            "runaway_max_per_min": self.cfg.get("runaway_max_per_min", 30),
+            "throttled": False,
+        }
+        snapshot = {
+            "paused": paused,
+            "global": global_block,
+            "cc_policy": self.cfg.get("cc_policy", {}),
+            "detected_tools": self.detected,
+            "learn_candidates": read_learn_candidates(),
+            "tabs": {},
+            "config_errors": list(_CONFIG_ERRORS),
+        }
         now = time.time()
         for sess in all_sessions(self.app):
             sid = sess.session_id
@@ -231,6 +318,17 @@ class Autopilot:
                 per_tab_all = (await sess.async_get_variable("user.autopilot_all")) == "on"
             except Exception:
                 per_tab_all = False
+            # Per-tab dry-run override ("on"/"off"); defaults off.
+            try:
+                tab_dry = (await sess.async_get_variable("user.autopilot_dryrun")) == "on"
+            except Exception:
+                tab_dry = False
+            # Per-tab rule override (string; "" = inherit global). Only valid values win.
+            try:
+                tab_rule_raw = (await sess.async_get_variable("user.autopilot_rule")) or ""
+            except Exception:
+                tab_rule_raw = ""
+            eff_rule = tab_rule_raw if tab_rule_raw in _VALID_RULES else glob_rule
             # Effective: this tab will answer destructive prompts if its own override is
             # set, OR it's armed and the global flag is on.
             eff_all = per_tab_all or (armed and glob_all)
@@ -239,10 +337,17 @@ class Autopilot:
             if not armed:
                 self.s.pop(sid, None)
                 continue
-            snapshot["armed"].append(
-                {"id": sid, "name": await session_name(sess), "all": eff_all})
+            name = await session_name(sess)
+            snapshot["tabs"][sid] = {
+                "armed": True,
+                "all": eff_all,
+                "dry_run": tab_dry,
+                "rule": tab_rule_raw if tab_rule_raw in _VALID_RULES else "",
+                "needs_attention": 0,
+                "name": name,
+            }
             if not paused:
-                await self.evaluate(sess, now, eff_all)
+                await self.evaluate(sess, now, eff_all, eff_rule)
         self.write_state(snapshot)
         self.write_dashboard(snapshot)
 
@@ -262,8 +367,10 @@ class Autopilot:
             await apply_tab_color(sess, desired)
             self.colors[sid] = desired
 
-    async def evaluate(self, sess, now, eff_all):
+    async def evaluate(self, sess, now, eff_all, eff_rule=None):
         sid = sess.session_id
+        if eff_rule is None:
+            eff_rule = self.cfg["rule"]
         st = self.st(sid)
         try:
             contents = await sess.async_get_screen_contents()
@@ -288,10 +395,20 @@ class Autopilot:
         if st["handled"] == h:
             return
 
+        # Layer coordination (§K): when the PreToolUse hook is installed it OWNS Claude Code
+        # permission prompts. The keystroke layer must not press a key on them (that would
+        # bypass the allowlist on an intentional escalation). AskUserQuestion / other TUIs
+        # still fall through to normal handling below.
+        if self.cfg.get("cc_hook_enabled") and looks_like_cc_permission(lines):
+            st["handled"] = h
+            log(f"DEFER-cc sid={sid[:8]}")
+            await self.maybe_focus(sess)
+            return
+
         opts = find_options(lines)
         if self.cfg.get("debug"):
             # raw repr of the bottom lines so hidden/leading chars are visible
-            dump = " ".join(repr(l) for l in lines[-14:] if l.strip())
+            dump = " ".join(repr(ln) for ln in lines[-14:] if ln.strip())
             log(f"DEBUG idle sid={sid[:8]} options={len(opts) if opts else 0} "
                 f"lines={dump[:700]}")
         if not opts:
@@ -300,9 +417,9 @@ class Autopilot:
             return
         count = len(opts)
         q = extract_question(lines, opts[0][0])
-        choice = decide(count, self.cfg["rule"])
+        choice = decide(count, eff_rule)
         if self.cfg.get("debug"):
-            log(f"DEBUG idle, {count} options, rule={self.cfg['rule']} "
+            log(f"DEBUG idle, {count} options, rule={eff_rule} "
                 f"-> choice={choice} sid={sid[:8]} q=[{q}]")
 
         if choice is None:
@@ -355,14 +472,16 @@ class Autopilot:
 
     def write_dashboard(self, snapshot):
         try:
+            tabs = snapshot.get("tabs", {})
+            glob = snapshot.get("global", {})
             rows = "".join(
-                f"<li>🤖{'⚡' if a.get('all') else ''} {(a['name'] or a['id'][:8])}</li>"
-                for a in snapshot["armed"]
+                f"<li>🤖{'⚡' if a.get('all') else ''} {(a.get('name') or sid[:8])}</li>"
+                for sid, a in tabs.items()
             ) or "<li class=dim>(no armed tabs)</li>"
-            logs = "".join(f"<div class=log>{l.strip()}</div>"
-                           for l in recent_log(10)) or "<div class=dim>no actions yet</div>"
+            logs = "".join(f"<div class=log>{ln.strip()}</div>"
+                           for ln in recent_log(10)) or "<div class=dim>no actions yet</div>"
             status = "⏸ PAUSED" if snapshot["paused"] else "● active"
-            if snapshot.get("answer_destructive"):
+            if glob.get("answer_destructive"):
                 status += " · ⚡all"
             html = f"""<!doctype html><meta charset=utf-8>
 <meta http-equiv=refresh content=2>
@@ -372,7 +491,7 @@ class Autopilot:
  .dim{{color:#888}} .log{{color:#9cdcfe;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
  .hd{{display:flex;justify-content:space-between}} .pill{{color:#3fa34d}}
 </style>
-<div class=hd><b>Autopilot</b><span class=pill>{status} · {snapshot['rule']}</span></div>
+<div class=hd><b>Autopilot</b><span class=pill>{status} · {glob.get('rule', '')}</span></div>
 <h3>Armed tabs</h3><ul>{rows}</ul>
 <h3>Recent</h3>{logs}
 <div class=dim style=margin-top:6px>toggle: ⌘⌥A · pause: <code>autopilot pause</code></div>"""
@@ -535,7 +654,8 @@ async def main(connection):
     _dash_server = None
     try:
         ap_for_dash = Autopilot(app)
-        ap_for_dash.write_dashboard({"paused": False, "rule": cfg["rule"], "armed": []})
+        ap_for_dash.write_dashboard(
+            {"paused": False, "global": {"rule": cfg["rule"]}, "tabs": {}})
         _dash_server = await register_toolbelt(connection)
         log("registered toolbelt panel")
     except Exception as e:
