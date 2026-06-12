@@ -20,12 +20,15 @@ Runs as an iTerm2 AutoLaunch script (iTerm's bundled Python provides `iterm2`).
 import asyncio
 import json
 import os
+import secrets
 import time
 
 import iterm2
 
+import panel
 from autopilot_core import (
     _color_knob_to_hex,
+    apply_preset,
     decide,
     detect_tools,
     extract_question,
@@ -573,39 +576,195 @@ async def register_statusbar(connection, app, cfg):
     await component.async_register(connection, coro, onclick=onclick)
 
 
-async def _dashboard_http_handler(reader, writer):
-    """Serve dashboard.html on each request (iTerm's webview polls via meta-refresh)."""
-    try:
-        await reader.readline()                 # request line
-        while True:                             # drain headers
-            line = await reader.readline()
-            if line in (b"\r\n", b"\n", b""):
-                break
+async def _read_http_request(reader):
+    """Read a full HTTP request (request line + headers + Content-Length body) and
+    return the raw bytes. Tolerant of missing/short body."""
+    raw = b""
+    # headers terminate at the first blank line
+    while b"\r\n\r\n" not in raw and b"\n\n" not in raw:
+        chunk = await reader.readline()
+        if not chunk:
+            break
+        raw += chunk
+    # figure out Content-Length and read the body
+    head = raw.split(b"\r\n\r\n", 1)[0] if b"\r\n\r\n" in raw else raw.split(b"\n\n", 1)[0]
+    clen = 0
+    for ln in head.split(b"\n"):
+        if ln.lower().startswith(b"content-length:"):
+            try:
+                clen = int(ln.split(b":", 1)[1].strip())
+            except Exception:
+                clen = 0
+            break
+    if clen:
+        sep = b"\r\n\r\n" if b"\r\n\r\n" in raw else b"\n\n"
+        already = len(raw.split(sep, 1)[1]) if sep in raw else 0
+        remaining = clen - already
+        if remaining > 0:
+            try:
+                raw += await reader.readexactly(remaining)
+            except Exception:
+                pass
+    return raw
+
+
+def _make_dashboard_handler(app, ap, nonce):
+    """Build the per-server HTTP request router, closing over the iTerm app, the live
+    Autopilot instance (so /rescan mutates the instance the tick loop reads), and a
+    per-start nonce that authenticates every mutating POST.
+
+    Every branch is defensive: any error answers 500 and the server keeps looping so a
+    panel bug can never stop the auto-answer loop."""
+    async def handler(reader, writer):
         try:
-            with open(DASHBOARD_PATH, "rb") as f:
-                body = f.read()
+            raw = await _read_http_request(reader)
+            req = panel.parse_http_request(raw)
+            method = req.get("method", "GET")
+            path = req.get("path", "/")
+            query = req.get("query", {})
+            headers = req.get("headers", {})
+            body_str = req.get("body", "") or ""
+
+            if method == "GET":
+                if path == "/":
+                    resp = panel.html_response(panel.render_page(nonce))
+                elif path == "/state":
+                    try:
+                        with open(STATE_PATH, "rb") as f:
+                            state = json.loads(f.read() or b"{}")
+                    except Exception:
+                        state = {}
+                    resp = panel.json_response(state)
+                elif path == "/log":
+                    resp = panel.json_response(
+                        {"lines": [ln.rstrip() for ln in recent_log(40)]})
+                else:
+                    resp = panel.json_response({"error": "not found"}, 404)
+            elif method == "POST":
+                if not panel.check_token(headers, query, nonce):
+                    resp = panel.json_response({"error": "bad token"}, 403)
+                else:
+                    try:
+                        body = json.loads(body_str) if body_str.strip() else {}
+                    except Exception:
+                        body = {}
+                    if not isinstance(body, dict):
+                        body = {}
+                    resp = await _dispatch_post(app, ap, path, body, query)
+            else:
+                resp = panel.json_response({"error": "not found"}, 404)
+
+            writer.write(resp)
+            await writer.drain()
+        except Exception as e:
+            log(f"panel handler error: {e}")
+            try:
+                writer.write(panel.json_response({"error": "internal"}, 500))
+                await writer.drain()
+            except Exception:
+                pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+    return handler
+
+
+async def _dispatch_post(app, ap, path, body, query):
+    """Dispatch an authenticated POST to its action. Returns response bytes."""
+    if path == "/config":
+        updates = body if isinstance(body, dict) else {}
+        save_config_merge(updates)
+        return panel.json_response({"ok": True})
+
+    if path == "/preset":
+        name = body.get("name")
+        ups = apply_preset(name)
+        if ups:
+            save_config_merge(ups)
+        return panel.json_response({"ok": bool(ups)})
+
+    if path == "/tab":
+        sid = body.get("sid")
+        key = body.get("key")
+        value = body.get("value")
+        varmap = {
+            "armed": "user.autopilot",
+            "all": "user.autopilot_all",
+            "dry_run": "user.autopilot_dryrun",
+            "rule": "user.autopilot_rule",
+        }
+        varname = varmap.get(key)
+        sess = app.get_session_by_id(sid) if sid else None
+        if sess and varname:
+            setval = value if key == "rule" else ("on" if value else "off")
+            await sess.async_set_variable(varname, setval)
+        return panel.json_response({"ok": True})
+
+    if path == "/rescan":
+        try:
+            ap.detected = detect_tools()
         except Exception:
-            body = b"<!doctype html><meta http-equiv=refresh content=2>starting\xe2\x80\xa6"
-        head = ("HTTP/1.1 200 OK\r\n"
-                "Content-Type: text/html; charset=utf-8\r\n"
-                "Cache-Control: no-store\r\n"
-                "Connection: close\r\n"
-                "Content-Length: %d\r\n\r\n" % len(body)).encode()
-        writer.write(head + body)
-        await writer.drain()
-    except Exception:
-        pass
-    finally:
+            ap.detected = {}
+        return panel.json_response({"ok": True, "tools": list(ap.detected.keys())})
+
+    if path == "/learn":
+        pattern = body.get("pattern")
+        action = body.get("action")
+        if action == "add" and pattern is not None:
+            cur = list((load_config().get("cc_policy") or {}).get("allow", []))
+            if pattern not in cur:
+                cur.append(pattern)
+            pol = dict(load_config().get("cc_policy") or {})
+            pol["allow"] = cur
+            save_config_merge({"cc_policy": pol})
+        # add and dismiss both drop the candidate from learn.json
+        if action in ("add", "dismiss") and pattern is not None:
+            try:
+                items = read_learn_candidates()
+                items = [it for it in items
+                         if not (isinstance(it, dict) and it.get("pattern") == pattern)]
+                with open(LEARN_PATH, "w") as f:
+                    json.dump(items, f)
+            except Exception:
+                pass
+        return panel.json_response({"ok": True})
+
+    if path == "/activate":
+        sid = body.get("sid") or query.get("sid")
+        sess = app.get_session_by_id(sid) if sid else None
+        if sess:
+            await focus_session(app, sess)
+        return panel.json_response({"ok": True})
+
+    if path == "/pause":
         try:
-            writer.close()
+            open(PAUSE_PATH, "w").close()
         except Exception:
             pass
+        return panel.json_response({"ok": True})
+
+    if path == "/resume":
+        try:
+            if os.path.exists(PAUSE_PATH):
+                os.remove(PAUSE_PATH)
+        except Exception:
+            pass
+        return panel.json_response({"ok": True})
+
+    return panel.json_response({"error": "not found"}, 404)
 
 
-async def register_toolbelt(connection):
+async def register_toolbelt(connection, app, ap):
     """iTerm rejects file:// (REQUEST_MALFORMED), so serve over localhost http.
+    Now an interactive router (panel.py) backed by `app` (iTerm sessions) and `ap`
+    (the live Autopilot instance the tick loop reads — so /rescan mutates the same
+    .detected the daemon writes to state.json). A per-start nonce authenticates POSTs.
     Returns the server so the caller can keep a reference (prevents GC)."""
-    server = await asyncio.start_server(_dashboard_http_handler, "127.0.0.1", 0)
+    nonce = secrets.token_hex(16)
+    handler = _make_dashboard_handler(app, ap, nonce)
+    server = await asyncio.start_server(handler, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     url = f"http://127.0.0.1:{port}/"
     await iterm2.tool.async_register_web_view_tool(
@@ -649,20 +808,21 @@ async def main(connection):
     except Exception as e:
         log(f"status bar register failed (core loop continues): {e}")
 
+    # The single Autopilot instance that backs BOTH the tick loop and the panel.
+    # Sharing it is what makes a panel POST /rescan affect the state.json the loop
+    # writes (ap.detected is read by tick()).
+    ap = Autopilot(app)
+
     # Toolbelt dashboard — served over localhost http; non-fatal.
     # NOTE: _dash_server is held in this long-lived scope so it isn't garbage-collected.
     _dash_server = None
     try:
-        ap_for_dash = Autopilot(app)
-        ap_for_dash.write_dashboard(
-            {"paused": False, "global": {"rule": cfg["rule"]}, "tabs": {}})
-        _dash_server = await register_toolbelt(connection)
+        _dash_server = await register_toolbelt(connection, app, ap)
         log("registered toolbelt panel")
     except Exception as e:
         log(f"toolbelt register failed (core loop continues): {e}")
 
     log(f"daemon started (rule={cfg['rule']}, idle={cfg['idle_seconds']}s)")
-    ap = Autopilot(app)
     while True:
         try:
             await ap.tick()
