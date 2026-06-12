@@ -1,4 +1,4 @@
-from autopilot_core import validate_config, apply_preset, PRESETS
+from autopilot_core import apply_preset, PRESETS, should_focus, validate_config
 
 DEFAULTS = {"idle_seconds": 8, "rule": "binary-only", "notify": True}
 
@@ -31,3 +31,10 @@ def test_apply_preset_known_and_unknown():
 
 def test_presets_have_three_named():
     assert set(PRESETS) == {"conservative", "aggressive", "yolo"}
+
+
+def test_should_focus_only_when_elsewhere_and_enabled():
+    assert should_focus("A", "B", True) is True      # on a different tab, enabled
+    assert should_focus("B", "B", True) is False     # already on the target tab
+    assert should_focus("A", "B", False) is False     # disabled
+    assert should_focus(None, "B", True) is True      # unknown focus -> route to target

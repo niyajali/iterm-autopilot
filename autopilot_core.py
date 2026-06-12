@@ -330,3 +330,12 @@ PRESETS = {
 def apply_preset(name):
     """Return a config-updates dict for a named preset, or {} if unknown."""
     return dict(PRESETS.get(name, {}))
+
+
+# ── attention routing decision (pure) ─────────────────────────────
+def should_focus(focused_sid, target_sid, focus_on_skip):
+    """True when the daemon should select `target_sid`: the feature is on and the user
+    isn't already looking at that tab."""
+    if not focus_on_skip:
+        return False
+    return focused_sid != target_sid

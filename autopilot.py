@@ -26,7 +26,7 @@ import iterm2
 
 from autopilot_core import (
     find_options, decide, extract_question, is_destructive,
-    strip_markers, hex_to_rgb, _color_knob_to_hex,
+    strip_markers, hex_to_rgb, _color_knob_to_hex, should_focus,
 )
 
 CONFIG_DIR = os.path.expanduser("~/.config/iterm-autopilot")
@@ -50,6 +50,7 @@ DEFAULTS = {
     "notify": True,
     "debug": False,               # log what the daemon sees when an armed tab is idle
     "answer_destructive": False,  # global: armed tabs answer destructive prompts too (per-tab ⌘⌥⇧A overrides)
+    "focus_on_skip": True,         # select a tab when it needs you and you're elsewhere
     "tab_colors": True,
     "armed_color": "#3fa34d",     # green
     "paused_color": "#e0a73a",    # amber
@@ -164,6 +165,15 @@ async def apply_tab_color(sess, hexcolor):
         else:
             p.set_use_tab_color(False)
         await sess.async_set_profile_properties(p)
+    except Exception:
+        pass
+
+
+async def focus_session(app, sess):
+    """Select the tab/window owning `sess` and request attention — used when a tab
+    needs the human and they're on a different tab."""
+    try:
+        await sess.async_activate(select_tab=True, order_window_front=True)
     except Exception:
         pass
 
@@ -297,11 +307,13 @@ class Autopilot:
         if choice is None:
             st["handled"] = h
             log(f"LEAVE   ({count} opts) [{q}]  sid={sid[:8]}")
+            await self.maybe_focus(sess)
             return
         destructive = is_destructive(text, self.cfg["destructive_words"])
         if destructive and not eff_all:
             st["handled"] = h
             log(f"SKIP-destructive ({count} opts) [{q}]  sid={sid[:8]}")
+            await self.maybe_focus(sess)
             await notify(self.cfg, "Autopilot needs you",
                          f"Skipped a destructive prompt: {q}")
             return
@@ -318,6 +330,18 @@ class Autopilot:
         log(f"{tag} {choice} ({count} opts) [{q}]  sid={sid[:8]}")
         verb = "Pressed (destructive!)" if destructive else "Pressed"
         await notify(self.cfg, "Autopilot answered", f"{verb} {choice}: {q}")
+
+    async def maybe_focus(self, sess):
+        if not self.cfg.get("focus_on_skip", True):
+            return
+        try:
+            win = self.app.current_terminal_window
+            focused = win.current_tab.current_session.session_id if win and \
+                win.current_tab and win.current_tab.current_session else None
+        except Exception:
+            focused = None
+        if should_focus(focused, sess.session_id, self.cfg.get("focus_on_skip", True)):
+            await focus_session(self.app, sess)
 
     def write_state(self, snapshot):
         try:
