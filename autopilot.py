@@ -20,17 +20,40 @@ Runs as an iTerm2 AutoLaunch script (iTerm's bundled Python provides `iterm2`).
 import asyncio
 import json
 import os
-import re
+import secrets
+import shutil
 import time
 
 import iterm2
 
-CONFIG_DIR = os.path.expanduser("~/.config/iterm-autopilot")
+import panel
+from autopilot_core import (
+    _color_knob_to_hex,
+    apply_preset,
+    decide,
+    detect_tools,
+    extract_question,
+    find_options,
+    hex_to_rgb,
+    is_destructive,
+    looks_like_cc_permission,
+    should_focus,
+    strip_markers,
+    validate_config,
+)
+
+CONFIG_DIR = os.environ.get("ITERM_AUTOPILOT_DIR") or os.path.expanduser("~/.config/iterm-autopilot")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 LOG_PATH = os.path.join(CONFIG_DIR, "actions.log")
 STATE_PATH = os.path.join(CONFIG_DIR, "state.json")
 PAUSE_PATH = os.path.join(CONFIG_DIR, "paused")
 DASHBOARD_PATH = os.path.join(CONFIG_DIR, "dashboard.html")
+LEARN_PATH = os.path.join(CONFIG_DIR, "learn.json")
+RESCAN_PATH = os.path.join(CONFIG_DIR, "rescan")
+
+# Mirrors autopilot_core._VALID_RULES; used to validate per-tab rule overrides
+# without importing a private name (keeps the import block stable).
+_VALID_RULES = ("binary-only", "always-1", "press-last")
 
 SB_IDENTIFIER = "com.iterm-autopilot.statusbar"
 TOOL_IDENTIFIER = "com.iterm-autopilot.toolbelt"
@@ -42,23 +65,52 @@ DEFAULTS = {
     "rule": "binary-only",        # binary-only | always-1 | press-last
     "send_format": "{n}\r",
     "marker": "🤖",
+    "all_marker": "⚡",           # title suffix shown when a tab also answers destructive prompts
     "notify": True,
     "debug": False,               # log what the daemon sees when an armed tab is idle
+    "answer_destructive": False,  # global: armed tabs answer destructive prompts too (per-tab ⌘⌥⇧A overrides)
+    "focus_on_skip": True,         # select a tab when it needs you and you're elsewhere
     "tab_colors": True,
     "armed_color": "#3fa34d",     # green
     "paused_color": "#e0a73a",    # amber
+    "answer_all_color": "#c2502f",  # red — tab will press destructive prompts
     "destructive_words": [
         "delete", "remove", "overwrite", "force", "reset",
         "drop", "wipe", "rm ", "deploy", "push", "discard", "revert",
     ],
+    # ── Phase 2: semantic Claude Code control plane ──
+    "dry_run": False,
+    "preset": "conservative",
+    "cc_hook_enabled": False,
+    "sound_on_destructive": True,
+    "runaway_max_per_min": 30,
+    "cc_policy": {
+        "posture": "allowlist-first",
+        "allow": [
+            "Bash(git status)", "Bash(git diff)", "Bash(git log *)",
+            "Bash(git add *)", "Bash(git commit *)", "Bash(ls *)",
+            "Bash(cat *)", "Read(./**)", "Edit(./src/**)",
+        ],
+        "deny": [
+            "Bash(sudo *)", "Bash(rm -rf *)", "Bash(git push *)",
+            "Bash(curl *)", "Bash(wget *)", "Read(.env)",
+            "Read(~/.ssh/**)", "Edit(.env)",
+        ],
+        "ask": [],
+    },
 }
 
-OPTION_RE = re.compile(r"^[\s│┃|>❯›❭*\-]*(\d+)[.)]\s+\S")
-DECO = " \t│┃|>❯›❭*-"
-
-
 # ───────────────────────────── config ─────────────────────────────
+# Populated by load_config() via validate_config; tick() reads it for the
+# state.json snapshot. Stays empty when the config is clean.
+_CONFIG_ERRORS = []
+
+
 def load_config():
+    """Return the merged config (file over DEFAULTS). Validation errors do NOT drop
+    keys here — we keep the merged dict so existing callers are unaffected — but they
+    are recorded in the module global _CONFIG_ERRORS for tick()/the panel to surface."""
+    global _CONFIG_ERRORS
     cfg = dict(DEFAULTS)
     try:
         with open(CONFIG_PATH) as f:
@@ -67,6 +119,11 @@ def load_config():
         pass
     except Exception as e:
         print(f"[autopilot] bad config, using defaults: {e}")
+    try:
+        _clean, errors = validate_config(cfg, DEFAULTS)
+        _CONFIG_ERRORS = errors
+    except Exception:
+        _CONFIG_ERRORS = []
     return cfg
 
 
@@ -80,66 +137,6 @@ def save_config_merge(updates):
             json.dump(keep, f, indent=2)
     except Exception as e:
         print(f"[autopilot] could not write config: {e}")
-
-
-# ───────────────────────── prompt detection ───────────────────────
-def find_options(lines):
-    """Find the option block as the LAST `1.` followed by `2.`, `3.`, … scanning
-    downward (allowing one blank line between). Anchoring on the last `1.` ignores
-    stray numbered text in a command/preview shown ABOVE the prompt (Claude Code
-    bash-permission prompts render the command first, then the options)."""
-    one_idx = None
-    for i, l in enumerate(lines):
-        m = OPTION_RE.match(l)
-        if m and int(m.group(1)) == 1:
-            one_idx = i
-    if one_idx is None:
-        return None
-    block = [(one_idx, 1)]
-    expected = 2
-    blanks = 0
-    j = one_idx + 1
-    while j < len(lines):
-        m = OPTION_RE.match(lines[j])
-        if m and int(m.group(1)) == expected:
-            block.append((j, expected))
-            expected += 1
-            blanks = 0
-        elif lines[j].strip() == "":
-            blanks += 1
-            if blanks > 1:
-                break
-        else:
-            break
-        j += 1
-    return block
-
-
-def decide(num_options, rule):
-    if rule == "always-1":
-        return 1
-    if rule == "press-last":
-        return num_options
-    return 1 if num_options == 2 else None  # binary-only
-
-
-def extract_question(lines, first_opt_idx):
-    out = []
-    for i in range(first_opt_idx - 1, -1, -1):
-        s = lines[i].strip(DECO).strip()
-        if not s:
-            if out:
-                break
-            continue
-        out.append(s)
-        if len(out) >= 2:
-            break
-    return " ".join(reversed(out))[:200]
-
-
-def is_destructive(text, words):
-    t = text.lower()
-    return any(w in t for w in words)
 
 
 # ───────────────────────────── helpers ────────────────────────────
@@ -160,15 +157,47 @@ def recent_log(n=8):
         return []
 
 
-async def notify(cfg, title, msg):
+def read_learn_candidates():
+    """Read the PostToolUse learn hook's allow-list candidates (default [])."""
+    try:
+        with open(LEARN_PATH) as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+async def notify(cfg, title, msg, sound=None):
     if not cfg.get("notify"):
         return
     msg = msg.replace('"', "'")[:180]
     title = title.replace('"', "'")
+    # Prefer terminal-notifier when installed (richer, supports grouping); best-effort —
+    # any failure falls through to the osascript path below.
+    # NOTE: a future enhancement could add -execute to POST /activate (click-to-focus).
     try:
+        tn = shutil.which("terminal-notifier")
+    except Exception:
+        tn = None
+    if tn:
+        try:
+            args = [tn, "-title", title, "-message", msg,
+                    "-group", "com.iterm-autopilot"]
+            if sound:
+                args += ["-sound", "Funk"]
+            p = await asyncio.create_subprocess_exec(
+                *args,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            await p.wait()
+            return
+        except Exception:
+            pass  # fall back to osascript
+    try:
+        cmd = f'display notification "{msg}" with title "{title}"'
+        if sound:
+            cmd += ' sound name "Funk"'
         p = await asyncio.create_subprocess_exec(
-            "osascript", "-e",
-            f'display notification "{msg}" with title "{title}"',
+            "osascript", "-e", cmd,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         await p.wait()
     except Exception:
@@ -191,26 +220,23 @@ async def session_name(sess):
         return ""
 
 
-async def set_marker(sess, on, marker):
+async def set_markers(sess, armed, eff_all, marker, all_marker):
+    """Title prefix reflects state: 🤖 when armed, ⚡ when the tab will answer
+    destructive prompts (eff_all). Idempotent — only renames when it differs."""
     try:
         name = await session_name(sess)
-        has = name.startswith(marker)
-        if on and not has:
-            await sess.async_set_name(f"{marker} {name}".strip())
-        elif not on and has:
-            await sess.async_set_name(name[len(marker):].strip())
+        bare = strip_markers(name, (marker, all_marker))
+        prefix = (marker if armed else "") + (all_marker if eff_all else "")
+        desired = (f"{prefix} {bare}".strip() if prefix else bare)
+        if desired != name:
+            await sess.async_set_name(desired)
     except Exception:
         pass
 
 
 def hex_to_color(h):
-    h = (h or "").lstrip("#")
-    if len(h) != 6:
-        return None
-    try:
-        return iterm2.Color(int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
-    except Exception:
-        return None
+    rgb = hex_to_rgb(h)
+    return iterm2.Color(*rgb) if rgb else None
 
 
 async def apply_tab_color(sess, hexcolor):
@@ -228,14 +254,36 @@ async def apply_tab_color(sess, hexcolor):
         pass
 
 
-async def toggle_session(app, session_id, marker):
+async def focus_session(app, sess):
+    """Select the tab/window owning `sess` and request attention — used when a tab
+    needs the human and they're on a different tab."""
+    try:
+        # NOTE: confirm async_activate kwargs against the installed iterm2 API version.
+        await sess.async_activate(select_tab=True, order_window_front=True)
+    except Exception:
+        pass
+
+
+async def toggle_var(app, session_id, varname):
+    """Flip a per-session "on"/"off" user-var; returns the new value (None if no session)."""
     sess = app.get_session_by_id(session_id)
     if not sess:
-        return
-    cur = await sess.async_get_variable("user.autopilot")
+        return None
+    cur = await sess.async_get_variable(varname)
     newv = "off" if cur == "on" else "on"
-    await sess.async_set_variable("user.autopilot", newv)
-    await set_marker(sess, newv == "on", marker)
+    await sess.async_set_variable(varname, newv)
+    return newv
+
+
+async def toggle_session(app, session_id, marker):
+    """⌘⌥A — arm/disarm this tab."""
+    await toggle_var(app, session_id, "user.autopilot")
+    # The next daemon tick reconciles markers/colors; nothing else to do here.
+
+
+async def toggle_answer_all(app, session_id):
+    """⌘⌥⇧A — toggle this tab's 'answer destructive prompts too' override."""
+    return await toggle_var(app, session_id, "user.autopilot_all")
 
 
 # ─────────────────────────── the daemon ───────────────────────────
@@ -245,16 +293,57 @@ class Autopilot:
         self.cfg = load_config()
         self.s = {}        # session_id -> idle/cooldown runtime state
         self.colors = {}   # session_id -> last applied tab color (or None)
+        # Probe PATH once at startup for installed dev tools → safe allow patterns.
+        # (Panel "rescan" can refresh this later; cheap enough to do here.)
+        try:
+            self.detected = detect_tools()
+        except Exception:
+            self.detected = {}
 
     def st(self, sid):
         return self.s.setdefault(sid, {
             "hash": None, "last_change": 0.0,
-            "cooldown_until": 0.0, "handled": None})
+            "cooldown_until": 0.0, "handled": None, "attention": 0})
 
     async def tick(self):
         self.cfg = load_config()  # reload so knob/config edits take effect live
+        # CLI 'autopilot rescan' drops a trigger file; re-probe PATH for dev tools.
+        if os.path.exists(RESCAN_PATH):
+            try:
+                self.detected = detect_tools()
+            except Exception:
+                pass
+            try:
+                os.remove(RESCAN_PATH)
+            except Exception:
+                pass
         paused = os.path.exists(PAUSE_PATH)
-        snapshot = {"paused": paused, "rule": self.cfg["rule"], "armed": []}
+        glob_all = bool(self.cfg.get("answer_destructive"))
+        glob_rule = self.cfg["rule"]
+        # v2 state.json (the shared bus for the CC hook + CLI + panel).
+        global_block = {
+            "rule": glob_rule,
+            "idle_seconds": self.cfg["idle_seconds"],
+            "poll_seconds": self.cfg["poll_seconds"],
+            "cooldown_seconds": self.cfg["cooldown_seconds"],
+            "answer_destructive": glob_all,
+            "dry_run": bool(self.cfg.get("dry_run")),
+            "preset": self.cfg.get("preset", "conservative"),
+            "cc_hook_enabled": bool(self.cfg.get("cc_hook_enabled")),
+            "focus_on_skip": bool(self.cfg.get("focus_on_skip", True)),
+            "sound_on_destructive": bool(self.cfg.get("sound_on_destructive", True)),
+            "runaway_max_per_min": self.cfg.get("runaway_max_per_min", 30),
+            "throttled": False,
+        }
+        snapshot = {
+            "paused": paused,
+            "global": global_block,
+            "cc_policy": self.cfg.get("cc_policy", {}),
+            "detected_tools": self.detected,
+            "learn_candidates": read_learn_candidates(),
+            "tabs": {},
+            "config_errors": list(_CONFIG_ERRORS),
+        }
         now = time.time()
         for sess in all_sessions(self.app):
             sid = sess.session_id
@@ -262,30 +351,68 @@ class Autopilot:
                 armed = (await sess.async_get_variable("user.autopilot")) == "on"
             except Exception:
                 continue
-            await set_marker(sess, armed, self.cfg["marker"])
-            await self.reconcile_color(sess, armed, paused)
+            try:
+                per_tab_all = (await sess.async_get_variable("user.autopilot_all")) == "on"
+            except Exception:
+                per_tab_all = False
+            # Per-tab dry-run override ("on"/"off"); defaults off.
+            try:
+                tab_dry = (await sess.async_get_variable("user.autopilot_dryrun")) == "on"
+            except Exception:
+                tab_dry = False
+            # Per-tab rule override (string; "" = inherit global). Only valid values win.
+            try:
+                tab_rule_raw = (await sess.async_get_variable("user.autopilot_rule")) or ""
+            except Exception:
+                tab_rule_raw = ""
+            eff_rule = tab_rule_raw if tab_rule_raw in _VALID_RULES else glob_rule
+            # Effective: this tab will answer destructive prompts if its own override is
+            # set, OR it's armed and the global flag is on.
+            eff_all = per_tab_all or (armed and glob_all)
+            await set_markers(sess, armed, eff_all, self.cfg["marker"], self.cfg["all_marker"])
+            await self.reconcile_color(sess, armed, paused, eff_all)
             if not armed:
                 self.s.pop(sid, None)
                 continue
-            snapshot["armed"].append({"id": sid, "name": await session_name(sess)})
+            name = await session_name(sess)
+            attention = self.st(sid)["attention"]
+            snapshot["tabs"][sid] = {
+                "armed": True,
+                "all": eff_all,
+                "dry_run": tab_dry,
+                "rule": tab_rule_raw if tab_rule_raw in _VALID_RULES else "",
+                "needs_attention": attention,
+                "name": name,
+            }
+            try:
+                await sess.async_set_variable("user.autopilot_badge", str(attention))
+            except Exception:
+                pass
             if not paused:
-                await self.evaluate(sess, now)
+                await self.evaluate(sess, now, eff_all, eff_rule)
         self.write_state(snapshot)
         self.write_dashboard(snapshot)
 
-    async def reconcile_color(self, sess, armed, paused):
+    async def reconcile_color(self, sess, armed, paused, eff_all):
         if not self.cfg.get("tab_colors", True):
             return
         sid = sess.session_id
         desired = None
         if armed:
-            desired = self.cfg["paused_color"] if paused else self.cfg["armed_color"]
+            if paused:
+                desired = self.cfg["paused_color"]
+            elif eff_all:
+                desired = self.cfg.get("answer_all_color", self.cfg["armed_color"])
+            else:
+                desired = self.cfg["armed_color"]
         if self.colors.get(sid) != desired:
             await apply_tab_color(sess, desired)
             self.colors[sid] = desired
 
-    async def evaluate(self, sess, now):
+    async def evaluate(self, sess, now, eff_all, eff_rule=None):
         sid = sess.session_id
+        if eff_rule is None:
+            eff_rule = self.cfg["rule"]
         st = self.st(sid)
         try:
             contents = await sess.async_get_screen_contents()
@@ -302,6 +429,7 @@ class Autopilot:
         if st["hash"] != h:
             st["hash"] = h
             st["last_change"] = now
+            st["attention"] = 0  # human acted / output moved on
             return
         if now < st["cooldown_until"]:
             return
@@ -310,10 +438,21 @@ class Autopilot:
         if st["handled"] == h:
             return
 
+        # Layer coordination (§K): when the PreToolUse hook is installed it OWNS Claude Code
+        # permission prompts. The keystroke layer must not press a key on them (that would
+        # bypass the allowlist on an intentional escalation). AskUserQuestion / other TUIs
+        # still fall through to normal handling below.
+        if self.cfg.get("cc_hook_enabled") and looks_like_cc_permission(lines):
+            st["handled"] = h
+            st["attention"] += 1
+            log(f"DEFER-cc sid={sid[:8]}")
+            await self.maybe_focus(sess)
+            return
+
         opts = find_options(lines)
         if self.cfg.get("debug"):
             # raw repr of the bottom lines so hidden/leading chars are visible
-            dump = " ".join(repr(l) for l in lines[-14:] if l.strip())
+            dump = " ".join(repr(ln) for ln in lines[-14:] if ln.strip())
             log(f"DEBUG idle sid={sid[:8]} options={len(opts) if opts else 0} "
                 f"lines={dump[:700]}")
         if not opts:
@@ -322,20 +461,26 @@ class Autopilot:
             return
         count = len(opts)
         q = extract_question(lines, opts[0][0])
-        choice = decide(count, self.cfg["rule"])
+        choice = decide(count, eff_rule)
         if self.cfg.get("debug"):
-            log(f"DEBUG idle, {count} options, rule={self.cfg['rule']} "
+            log(f"DEBUG idle, {count} options, rule={eff_rule} "
                 f"-> choice={choice} sid={sid[:8]} q=[{q}]")
 
         if choice is None:
             st["handled"] = h
+            st["attention"] += 1
             log(f"LEAVE   ({count} opts) [{q}]  sid={sid[:8]}")
+            await self.maybe_focus(sess)
             return
-        if is_destructive(text, self.cfg["destructive_words"]):
+        destructive = is_destructive(text, self.cfg["destructive_words"])
+        if destructive and not eff_all:
             st["handled"] = h
+            st["attention"] += 1
             log(f"SKIP-destructive ({count} opts) [{q}]  sid={sid[:8]}")
+            await self.maybe_focus(sess)
             await notify(self.cfg, "Autopilot needs you",
-                         f"Skipped a destructive prompt: {q}")
+                         f"Skipped a destructive prompt: {q}",
+                         sound=self.cfg.get("sound_on_destructive", True))
             return
 
         seq = self.cfg["send_format"].format(n=choice)
@@ -346,8 +491,25 @@ class Autopilot:
             return
         st["handled"] = h
         st["cooldown_until"] = now + self.cfg["cooldown_seconds"]
-        log(f"PRESS {choice} ({count} opts) [{q}]  sid={sid[:8]}")
-        await notify(self.cfg, "Autopilot answered", f"Pressed {choice}: {q}")
+        tag = "PRESS⚡" if destructive else "PRESS "  # ⚡ = answered a destructive prompt
+        log(f"{tag} {choice} ({count} opts) [{q}]  sid={sid[:8]}")
+        verb = "Pressed (destructive!)" if destructive else "Pressed"
+        await notify(self.cfg, "Autopilot answered", f"{verb} {choice}: {q}",
+                     sound=(self.cfg.get("sound_on_destructive", True) if destructive else None))
+
+    async def maybe_focus(self, sess):
+        enabled = self.cfg.get("focus_on_skip", True)
+        if not enabled:
+            return
+        try:
+            win = self.app.current_terminal_window
+            focused = (win.current_tab.current_session.session_id
+                       if win and win.current_tab and win.current_tab.current_session
+                       else None)
+        except Exception:
+            focused = None
+        if should_focus(focused, sess.session_id, enabled):
+            await focus_session(self.app, sess)
 
     def write_state(self, snapshot):
         try:
@@ -358,12 +520,17 @@ class Autopilot:
 
     def write_dashboard(self, snapshot):
         try:
+            tabs = snapshot.get("tabs", {})
+            glob = snapshot.get("global", {})
             rows = "".join(
-                f"<li>🤖 {(a['name'] or a['id'][:8])}</li>" for a in snapshot["armed"]
+                f"<li>🤖{'⚡' if a.get('all') else ''} {(a.get('name') or sid[:8])}</li>"
+                for sid, a in tabs.items()
             ) or "<li class=dim>(no armed tabs)</li>"
-            logs = "".join(f"<div class=log>{l.strip()}</div>"
-                           for l in recent_log(10)) or "<div class=dim>no actions yet</div>"
+            logs = "".join(f"<div class=log>{ln.strip()}</div>"
+                           for ln in recent_log(10)) or "<div class=dim>no actions yet</div>"
             status = "⏸ PAUSED" if snapshot["paused"] else "● active"
+            if glob.get("answer_destructive"):
+                status += " · ⚡all"
             html = f"""<!doctype html><meta charset=utf-8>
 <meta http-equiv=refresh content=2>
 <style>
@@ -372,7 +539,7 @@ class Autopilot:
  .dim{{color:#888}} .log{{color:#9cdcfe;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
  .hd{{display:flex;justify-content:space-between}} .pill{{color:#3fa34d}}
 </style>
-<div class=hd><b>Autopilot</b><span class=pill>{status} · {snapshot['rule']}</span></div>
+<div class=hd><b>Autopilot</b><span class=pill>{status} · {glob.get('rule', '')}</span></div>
 <h3>Armed tabs</h3><ul>{rows}</ul>
 <h3>Recent</h3>{logs}
 <div class=dim style=margin-top:6px>toggle: ⌘⌥A · pause: <code>autopilot pause</code></div>"""
@@ -384,33 +551,6 @@ class Autopilot:
 
 # ──────────────────── status-bar knob value mapping ───────────────
 _knob_cache = {}
-
-
-def _color_knob_to_hex(v):
-    """ColorKnob payload format isn't firmly documented — handle the likely
-    shapes defensively and fall back to None (keeps config value) on anything odd."""
-    try:
-        if v is None:
-            return None
-        if isinstance(v, str):
-            return v if v.startswith("#") else "#" + v
-        if isinstance(v, dict):
-            # iTerm color dicts use 0..1 float components.
-            def comp(*keys):
-                for k in keys:
-                    if k in v:
-                        return v[k]
-                return None
-            r = comp("Red Component", "red", "r")
-            g = comp("Green Component", "green", "g")
-            b = comp("Blue Component", "blue", "b")
-            if None in (r, g, b):
-                return None
-            scale = 255 if max(r, g, b) <= 1.0 else 1
-            return "#%02x%02x%02x" % (int(r * scale), int(g * scale), int(b * scale))
-    except Exception:
-        pass
-    return None
 
 
 def sync_knobs_to_config(knobs):
@@ -425,6 +565,8 @@ def sync_knobs_to_config(knobs):
             pass
     if "notify" in knobs:
         updates["notify"] = bool(knobs["notify"])
+    if "answer_destructive" in knobs:
+        updates["answer_destructive"] = bool(knobs["answer_destructive"])
     for key in ("armed_color", "paused_color"):
         hx = _color_knob_to_hex(knobs.get(key))
         if hx:
@@ -442,6 +584,8 @@ async def register_statusbar(connection, app, cfg):
         iterm2.PositiveFloatingPointKnob("Idle seconds", cfg["idle_seconds"],
                                          "idle_seconds"),
         iterm2.CheckboxKnob("Notify on action", cfg["notify"], "notify"),
+        iterm2.CheckboxKnob("Answer destructive prompts (all armed tabs)",
+                            cfg["answer_destructive"], "answer_destructive"),
         iterm2.ColorKnob("Armed tab color",
                          hex_to_color(cfg["armed_color"]), "armed_color"),
         iterm2.ColorKnob("Paused tab color",
@@ -457,14 +601,19 @@ async def register_statusbar(connection, app, cfg):
     )
 
     @iterm2.StatusBarRPC
-    async def coro(knobs, arm=iterm2.Reference("user.autopilot?")):
+    async def coro(knobs, arm=iterm2.Reference("user.autopilot?"),
+                   allv=iterm2.Reference("user.autopilot_all?")):
         try:
             sync_knobs_to_config(knobs)
         except Exception:
             pass
         if os.path.exists(PAUSE_PATH):
             return "⏸ paused"
-        return "🤖 ON" if arm == "on" else "· off"
+        if arm == "on":
+            eff_all = (allv == "on") or bool(load_config().get("answer_destructive"))
+            return "🤖⚡ ON" if eff_all else "🤖 ON"
+        # ⚡ even when not armed, if this tab's own override is set (honest signal).
+        return "⚡ off" if allv == "on" else "· off"
 
     async def onclick(session_id):
         await toggle_session(app, session_id, cfg["marker"])
@@ -472,39 +621,195 @@ async def register_statusbar(connection, app, cfg):
     await component.async_register(connection, coro, onclick=onclick)
 
 
-async def _dashboard_http_handler(reader, writer):
-    """Serve dashboard.html on each request (iTerm's webview polls via meta-refresh)."""
-    try:
-        await reader.readline()                 # request line
-        while True:                             # drain headers
-            line = await reader.readline()
-            if line in (b"\r\n", b"\n", b""):
-                break
+async def _read_http_request(reader):
+    """Read a full HTTP request (request line + headers + Content-Length body) and
+    return the raw bytes. Tolerant of missing/short body."""
+    raw = b""
+    # headers terminate at the first blank line
+    while b"\r\n\r\n" not in raw and b"\n\n" not in raw:
+        chunk = await reader.readline()
+        if not chunk:
+            break
+        raw += chunk
+    # figure out Content-Length and read the body
+    head = raw.split(b"\r\n\r\n", 1)[0] if b"\r\n\r\n" in raw else raw.split(b"\n\n", 1)[0]
+    clen = 0
+    for ln in head.split(b"\n"):
+        if ln.lower().startswith(b"content-length:"):
+            try:
+                clen = int(ln.split(b":", 1)[1].strip())
+            except Exception:
+                clen = 0
+            break
+    if clen:
+        sep = b"\r\n\r\n" if b"\r\n\r\n" in raw else b"\n\n"
+        already = len(raw.split(sep, 1)[1]) if sep in raw else 0
+        remaining = clen - already
+        if remaining > 0:
+            try:
+                raw += await reader.readexactly(remaining)
+            except Exception:
+                pass
+    return raw
+
+
+def _make_dashboard_handler(app, ap, nonce):
+    """Build the per-server HTTP request router, closing over the iTerm app, the live
+    Autopilot instance (so /rescan mutates the instance the tick loop reads), and a
+    per-start nonce that authenticates every mutating POST.
+
+    Every branch is defensive: any error answers 500 and the server keeps looping so a
+    panel bug can never stop the auto-answer loop."""
+    async def handler(reader, writer):
         try:
-            with open(DASHBOARD_PATH, "rb") as f:
-                body = f.read()
+            raw = await _read_http_request(reader)
+            req = panel.parse_http_request(raw)
+            method = req.get("method", "GET")
+            path = req.get("path", "/")
+            query = req.get("query", {})
+            headers = req.get("headers", {})
+            body_str = req.get("body", "") or ""
+
+            if method == "GET":
+                if path == "/":
+                    resp = panel.html_response(panel.render_page(nonce))
+                elif path == "/state":
+                    try:
+                        with open(STATE_PATH, "rb") as f:
+                            state = json.loads(f.read() or b"{}")
+                    except Exception:
+                        state = {}
+                    resp = panel.json_response(state)
+                elif path == "/log":
+                    resp = panel.json_response(
+                        {"lines": [ln.rstrip() for ln in recent_log(40)]})
+                else:
+                    resp = panel.json_response({"error": "not found"}, 404)
+            elif method == "POST":
+                if not panel.check_token(headers, query, nonce):
+                    resp = panel.json_response({"error": "bad token"}, 403)
+                else:
+                    try:
+                        body = json.loads(body_str) if body_str.strip() else {}
+                    except Exception:
+                        body = {}
+                    if not isinstance(body, dict):
+                        body = {}
+                    resp = await _dispatch_post(app, ap, path, body, query)
+            else:
+                resp = panel.json_response({"error": "not found"}, 404)
+
+            writer.write(resp)
+            await writer.drain()
+        except Exception as e:
+            log(f"panel handler error: {e}")
+            try:
+                writer.write(panel.json_response({"error": "internal"}, 500))
+                await writer.drain()
+            except Exception:
+                pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+    return handler
+
+
+async def _dispatch_post(app, ap, path, body, query):
+    """Dispatch an authenticated POST to its action. Returns response bytes."""
+    if path == "/config":
+        updates = body if isinstance(body, dict) else {}
+        save_config_merge(updates)
+        return panel.json_response({"ok": True})
+
+    if path == "/preset":
+        name = body.get("name")
+        ups = apply_preset(name)
+        if ups:
+            save_config_merge(ups)
+        return panel.json_response({"ok": bool(ups)})
+
+    if path == "/tab":
+        sid = body.get("sid")
+        key = body.get("key")
+        value = body.get("value")
+        varmap = {
+            "armed": "user.autopilot",
+            "all": "user.autopilot_all",
+            "dry_run": "user.autopilot_dryrun",
+            "rule": "user.autopilot_rule",
+        }
+        varname = varmap.get(key)
+        sess = app.get_session_by_id(sid) if sid else None
+        if sess and varname:
+            setval = value if key == "rule" else ("on" if value else "off")
+            await sess.async_set_variable(varname, setval)
+        return panel.json_response({"ok": True})
+
+    if path == "/rescan":
+        try:
+            ap.detected = detect_tools()
         except Exception:
-            body = b"<!doctype html><meta http-equiv=refresh content=2>starting\xe2\x80\xa6"
-        head = ("HTTP/1.1 200 OK\r\n"
-                "Content-Type: text/html; charset=utf-8\r\n"
-                "Cache-Control: no-store\r\n"
-                "Connection: close\r\n"
-                "Content-Length: %d\r\n\r\n" % len(body)).encode()
-        writer.write(head + body)
-        await writer.drain()
-    except Exception:
-        pass
-    finally:
+            ap.detected = {}
+        return panel.json_response({"ok": True, "tools": list(ap.detected.keys())})
+
+    if path == "/learn":
+        pattern = body.get("pattern")
+        action = body.get("action")
+        if action == "add" and pattern is not None:
+            cur = list((load_config().get("cc_policy") or {}).get("allow", []))
+            if pattern not in cur:
+                cur.append(pattern)
+            pol = dict(load_config().get("cc_policy") or {})
+            pol["allow"] = cur
+            save_config_merge({"cc_policy": pol})
+        # add and dismiss both drop the candidate from learn.json
+        if action in ("add", "dismiss") and pattern is not None:
+            try:
+                items = read_learn_candidates()
+                items = [it for it in items
+                         if not (isinstance(it, dict) and it.get("pattern") == pattern)]
+                with open(LEARN_PATH, "w") as f:
+                    json.dump(items, f)
+            except Exception:
+                pass
+        return panel.json_response({"ok": True})
+
+    if path == "/activate":
+        sid = body.get("sid") or query.get("sid")
+        sess = app.get_session_by_id(sid) if sid else None
+        if sess:
+            await focus_session(app, sess)
+        return panel.json_response({"ok": True})
+
+    if path == "/pause":
         try:
-            writer.close()
+            open(PAUSE_PATH, "w").close()
         except Exception:
             pass
+        return panel.json_response({"ok": True})
+
+    if path == "/resume":
+        try:
+            if os.path.exists(PAUSE_PATH):
+                os.remove(PAUSE_PATH)
+        except Exception:
+            pass
+        return panel.json_response({"ok": True})
+
+    return panel.json_response({"error": "not found"}, 404)
 
 
-async def register_toolbelt(connection):
+async def register_toolbelt(connection, app, ap):
     """iTerm rejects file:// (REQUEST_MALFORMED), so serve over localhost http.
+    Now an interactive router (panel.py) backed by `app` (iTerm sessions) and `ap`
+    (the live Autopilot instance the tick loop reads — so /rescan mutates the same
+    .detected the daemon writes to state.json). A per-start nonce authenticates POSTs.
     Returns the server so the caller can keep a reference (prevents GC)."""
-    server = await asyncio.start_server(_dashboard_http_handler, "127.0.0.1", 0)
+    nonce = secrets.token_hex(16)
+    handler = _make_dashboard_handler(app, ap, nonce)
+    server = await asyncio.start_server(handler, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     url = f"http://127.0.0.1:{port}/"
     await iterm2.tool.async_register_web_view_tool(
@@ -529,6 +834,29 @@ async def main(connection):
     except Exception as e:
         log(f"RPC register failed: {e}")
 
+    # Hotkey: ⌘⌥⇧A → Invoke Script Function → autopilot_toggle_all(session_id: id)
+    # Per-tab override: make THIS tab answer destructive prompts too.
+    @iterm2.RPC
+    async def autopilot_toggle_all(session_id):
+        newv = await toggle_answer_all(app, session_id)
+        log(f"answer-all {newv} sid={(session_id or '')[:8]}")
+    try:
+        await autopilot_toggle_all.async_register(connection)
+        log("registered answer-all hotkey RPC")
+    except Exception as e:
+        log(f"answer-all RPC register failed: {e}")
+
+    # Hotkey: ⌘⌥D → toggle this tab's dry-run override (user.autopilot_dryrun).
+    @iterm2.RPC
+    async def autopilot_toggle_dry(session_id):
+        newv = await toggle_var(app, session_id, "user.autopilot_dryrun")
+        log(f"dry-run {newv} sid={(session_id or '')[:8]}")
+    try:
+        await autopilot_toggle_dry.async_register(connection)
+        log("registered toggle-dry hotkey RPC")
+    except Exception as e:
+        log(f"toggle-dry RPC register failed: {e}")
+
     # Status bar component (settings knobs + click-to-toggle) — non-fatal.
     try:
         await register_statusbar(connection, app, cfg)
@@ -536,19 +864,42 @@ async def main(connection):
     except Exception as e:
         log(f"status bar register failed (core loop continues): {e}")
 
+    # The single Autopilot instance that backs BOTH the tick loop and the panel.
+    # Sharing it is what makes a panel POST /rescan affect the state.json the loop
+    # writes (ap.detected is read by tick()).
+    ap = Autopilot(app)
+
+    # Hotkey: ⌘⌥J → jump to the next armed tab that needs attention (wraps around).
+    # Defined AFTER `ap` so it can read the live attention counts the tick loop maintains.
+    @iterm2.RPC
+    async def autopilot_focus_next(session_id):
+        try:
+            sessions = all_sessions(app)
+            ids = [s.session_id for s in sessions]
+            start = ids.index(session_id) + 1 if session_id in ids else 0
+            ordered = sessions[start:] + sessions[:start]
+            for s in ordered:
+                if ap.s.get(s.session_id, {}).get("attention", 0) > 0:
+                    await focus_session(app, s)
+                    return
+        except Exception as e:
+            log(f"focus-next error: {e}")
+    try:
+        await autopilot_focus_next.async_register(connection)
+        log("registered focus-next hotkey RPC")
+    except Exception as e:
+        log(f"focus-next RPC register failed: {e}")
+
     # Toolbelt dashboard — served over localhost http; non-fatal.
     # NOTE: _dash_server is held in this long-lived scope so it isn't garbage-collected.
     _dash_server = None
     try:
-        ap_for_dash = Autopilot(app)
-        ap_for_dash.write_dashboard({"paused": False, "rule": cfg["rule"], "armed": []})
-        _dash_server = await register_toolbelt(connection)
+        _dash_server = await register_toolbelt(connection, app, ap)
         log("registered toolbelt panel")
     except Exception as e:
         log(f"toolbelt register failed (core loop continues): {e}")
 
     log(f"daemon started (rule={cfg['rule']}, idle={cfg['idle_seconds']}s)")
-    ap = Autopilot(app)
     while True:
         try:
             await ap.tick()

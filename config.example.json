@@ -5,12 +5,45 @@
   "rule": "binary-only",
   "send_format": "{n}\r",
   "marker": "🤖",
+  "all_marker": "⚡",
   "notify": true,
+  "answer_destructive": false,
   "tab_colors": true,
   "armed_color": "#3fa34d",
   "paused_color": "#e0a73a",
+  "answer_all_color": "#c2502f",
   "destructive_words": [
     "delete", "remove", "overwrite", "force", "reset",
     "drop", "wipe", "rm ", "deploy", "push", "discard", "revert"
-  ]
+  ],
+  "dry_run": false,
+  "preset": "conservative",
+  "cc_hook_enabled": false,
+  "sound_on_destructive": true,
+  "runaway_max_per_min": 30,
+  "cc_policy": {
+    "posture": "allowlist-first",
+    "allow": [
+      "Bash(git status)",
+      "Bash(git diff)",
+      "Bash(git log *)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(ls *)",
+      "Bash(cat *)",
+      "Read(./**)",
+      "Edit(./src/**)"
+    ],
+    "deny": [
+      "Bash(sudo *)",
+      "Bash(rm -rf *)",
+      "Bash(git push *)",
+      "Bash(curl *)",
+      "Bash(wget *)",
+      "Read(.env)",
+      "Read(~/.ssh/**)",
+      "Edit(.env)"
+    ],
+    "ask": []
+  }
 }
