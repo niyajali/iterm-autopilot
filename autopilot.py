@@ -25,7 +25,7 @@ import time
 import iterm2
 
 from autopilot_core import (
-    OPTION_RE, DECO, find_options, decide, extract_question, is_destructive,
+    find_options, decide, extract_question, is_destructive,
     strip_markers, hex_to_rgb, _color_knob_to_hex,
 )
 
