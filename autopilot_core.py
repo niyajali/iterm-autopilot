@@ -6,6 +6,7 @@ and the tests. Keep this module dependency-free so every runtime can import it.
 import fnmatch
 import os
 import re
+import shutil
 
 # ── prompt detection ──────────────────────────────────────────────
 OPTION_RE = re.compile(r"^[\s│┃|>❯›❭*\-]*(\d+)[.)]\s+\S")
@@ -186,3 +187,38 @@ def match_policy(tool_name, tool_input, policy):
     if policy.get("posture") == "denylist-first":
         return ("allow", "denylist-first default")
     return (None, "no match")
+
+
+# ── machine tool auto-detection (safe subcommands only) ───────────
+SAFE_SUBCOMMANDS = {
+    "pnpm":   ["install", "i", "run *", "test", "build", "lint", "exec *", "dlx *"],
+    "yarn":   ["install", "run *", "test", "build", "lint"],
+    "npm":    ["install", "ci", "run *", "test"],
+    "bun":    ["install", "run *", "test", "build"],
+    "cargo":  ["build", "test", "check", "clippy", "run", "fmt"],
+    "gradle": ["build", "test", "check", "assemble"],
+    "mvn":    ["compile", "test", "package", "verify"],
+    "go":     ["build", "test", "vet", "run"],
+    "git":    ["status", "diff", "log *", "show *", "branch", "add *", "commit *"],
+    "docker": ["build *", "ps", "logs *"],
+    # tools with no safe-subcommand list get a bare invocation only (e.g. `make`);
+    # their targets come from project_tools(cwd).
+    "make":   [],
+}
+
+
+def detect_tools(path_env=None, exists=None):
+    """Probe PATH for known dev tools; return {tool: [allow-patterns]} of SAFE subcommands.
+    `exists(tool) -> bool` is injectable for tests; defaults to shutil.which."""
+    if exists is None:
+        def exists(tool):
+            return shutil.which(tool, path=path_env) is not None
+    out = {}
+    for tool, subs in SAFE_SUBCOMMANDS.items():
+        if not exists(tool):
+            continue
+        if subs:
+            out[tool] = [f"Bash({tool} {s})" for s in subs]
+        else:
+            out[tool] = [f"Bash({tool})"]
+    return out

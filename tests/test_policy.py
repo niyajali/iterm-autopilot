@@ -1,4 +1,4 @@
-from autopilot_core import match_policy
+from autopilot_core import SAFE_SUBCOMMANDS, detect_tools, match_policy
 
 ALLOWLIST = {
     "posture": "allowlist-first",
@@ -59,3 +59,22 @@ def test_dotfile_deny_is_exact_not_substring():
     policy = {"posture": "allowlist-first", "allow": [], "deny": ["Read(.env)"]}
     assert match_policy("Read", {"file_path": ".env"}, policy)[0] == "deny"
     assert match_policy("Read", {"file_path": "env"}, policy)[0] is None
+
+
+def test_detect_tools_uses_injected_exists():
+    present = {"pnpm", "cargo"}
+    out = detect_tools(exists=lambda t: t in present)
+    assert set(out.keys()) == {"pnpm", "cargo"}
+    assert "Bash(pnpm install)" in out["pnpm"]
+    assert "Bash(cargo build)" in out["cargo"]
+
+
+def test_detect_tools_never_emits_destructive():
+    out = detect_tools(exists=lambda t: True)
+    flat = [p for pats in out.values() for p in pats]
+    for bad in ("publish", "deploy", "push", "system prune"):
+        assert not any(bad in p for p in flat), f"{bad} must never be auto-allowed"
+
+
+def test_safe_subcommands_table_present():
+    assert "pnpm" in SAFE_SUBCOMMANDS and "cargo" in SAFE_SUBCOMMANDS
