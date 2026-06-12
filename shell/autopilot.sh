@@ -116,7 +116,7 @@ PY
   fi
   echo "recent CC actions:"
   local cc_lines
-  cc_lines="$(grep '  CC-' "$_ap_dir/actions.log" 2>/dev/null | tail -n 8)"
+  cc_lines="$(grep 'CC-' "$_ap_dir/actions.log" 2>/dev/null | tail -n 8)"
   if [ -n "$cc_lines" ]; then
     printf '%s\n' "$cc_lines"
   else

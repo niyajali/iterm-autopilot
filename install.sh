@@ -95,8 +95,11 @@ if [ "${ITERM_AUTOPILOT_INSTALL_HOOK:-}" = "1" ]; then
   else
     CC_SETTINGS="$HOME/.claude/settings.json"
     mkdir -p "$HOME/.claude"
-    PRE_HOOK="$SRC/hooks/cc_autopilot.py"
-    POST_HOOK="$SRC/hooks/cc_learn.py"
+    # Register with an explicit python3 interpreter — Claude Code runs the hook command
+    # via the shell, so a bare (non-executable) path would fail with permission denied.
+    chmod +x "$SRC/hooks/"*.py 2>/dev/null || true
+    PRE_HOOK="python3 \"$SRC/hooks/cc_autopilot.py\""
+    POST_HOOK="python3 \"$SRC/hooks/cc_learn.py\""
     HOOKS_DIR="$SRC/hooks"
     if ITERM_PRE="$PRE_HOOK" ITERM_POST="$POST_HOOK" ITERM_HOOKS_DIR="$HOOKS_DIR" \
        ITERM_CC_SETTINGS="$CC_SETTINGS" python3 - <<'PY'

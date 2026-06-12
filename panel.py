@@ -171,10 +171,9 @@ _PAGE_TEMPLATE = r"""<!DOCTYPE html>
     <div class="row">
       <label>Rule
         <select id="g-rule">
-          <option value="always-1">always-1</option>
           <option value="binary-only">binary-only</option>
-          <option value="safe-default">safe-default</option>
-          <option value="never">never</option>
+          <option value="always-1">always-1</option>
+          <option value="press-last">press-last</option>
         </select>
       </label>
       <label>Idle seconds <input type="number" id="g-idle" min="0" step="1"></label>
@@ -287,7 +286,7 @@ function checkbox(checked, onchange) {
   c.addEventListener("change", () => onchange(c.checked));
   return c;
 }
-const RULES = ["always-1", "binary-only", "safe-default", "never"];
+const RULES = ["binary-only", "always-1", "press-last"];
 function ruleSelect(value, onchange) {
   const s = el("select");
   for (const r of RULES) {

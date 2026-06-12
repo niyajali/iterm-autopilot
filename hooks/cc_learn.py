@@ -14,6 +14,7 @@ decision).
 import json
 import os
 import sys
+import time
 
 # Resolve autopilot_core: the installer rewrites this with an absolute path; for
 # the in-repo / test layout the module lives one directory up (the repo root).
@@ -41,8 +42,9 @@ def _load_json(path, default):
 
 def _log(line):
     try:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
         with open(os.path.join(CONFIG_DIR, "actions.log"), "a") as f:
-            f.write(line + "\n")
+            f.write(f"{ts}  {line}\n")
     except Exception:
         pass
 
