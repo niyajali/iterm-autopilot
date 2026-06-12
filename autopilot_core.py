@@ -341,3 +341,50 @@ def should_focus(focused_sid, target_sid, focus_on_skip):
     if not focus_on_skip:
         return False
     return focused_sid != target_sid
+
+
+# ── Claude Code policy merge + learning + runaway throttle (pure) ──
+def effective_cc_policy(cc_policy, detected_tools, project_pats=None):
+    """Merge the configured cc_policy allow-list with auto-detected tool patterns and
+    per-project patterns. posture/deny/ask pass through unchanged; allow is the
+    concatenation (cc_policy.allow + detected_tools.values() + project_pats),
+    de-duplicated preserving first-seen order."""
+    merged = list(cc_policy.get("allow", []))
+    for pats in detected_tools.values():
+        merged += list(pats)
+    merged += list(project_pats or [])
+    seen = set()
+    allow = []
+    for pat in merged:
+        if pat not in seen:
+            seen.add(pat)
+            allow.append(pat)
+    return {
+        "posture": cc_policy.get("posture", "allowlist-first"),
+        "deny": list(cc_policy.get("deny", [])),
+        "ask": list(cc_policy.get("ask", [])),
+        "allow": allow,
+    }
+
+
+def learn_key(tool_name, tool_input):
+    """Collapse a tool call into a stable candidate-rule key for the learn log."""
+    ti = tool_input or {}
+    if tool_name in ("Bash", "PowerShell"):
+        cmd = (ti.get("command", "") or "").strip()
+        first = cmd.split()[0] if cmd else ""
+        return f"{tool_name}({first} *)" if first else tool_name
+    if tool_name in ("Read", "Edit", "Write"):
+        path = ti.get("file_path") or ti.get("path") or ""
+        return f"{tool_name}({path})"
+    return tool_name
+
+
+def prune_recent(timestamps, now, window=60.0):
+    """Keep only timestamps within `window` seconds of `now`."""
+    return [t for t in timestamps if now - t < window]
+
+
+def is_runaway(timestamps, now, max_per_min=30, window=60.0):
+    """True when the number of recent timestamps meets/exceeds the per-minute cap."""
+    return len(prune_recent(timestamps, now, window)) >= max_per_min
