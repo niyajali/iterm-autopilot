@@ -1,107 +1,85 @@
-# Design — iterm-autopilot
-
-**Date:** 2026-06-11
+# Design notes
 
 ## Problem
 
-Claude Code (and similar TUIs) pause on multiple-choice prompts that require a
-keypress (1/2/3 or arrows+Enter). When running many parallel iTerm tabs, some are
-routine and could safely auto-advance, while others need genuine human judgement.
-We want to **auto-answer routine prompts in chosen tabs, on demand, without touching
-the rest** — and toggle that per tab at any time.
+Claude Code and similar terminal tools pause on multiple-choice prompts that need a
+keypress. When you run many iTerm tabs at once, some prompts are routine and could
+advance on their own, while others need a real decision. The goal is to auto-answer the
+routine prompts in chosen tabs, on demand, without touching the rest, and to be able to
+turn that on or off per tab at any time.
 
-## Approach chosen
+## Approach
 
-A background **keystroke-injection daemon** over iTerm2's Python API. Rejected the
-alternative (relaunching tabs with `AskUserQuestion` disabled) because it can't be
-toggled mid-session — the explicit requirement is live, per-tab arm/disarm.
+A background daemon over iTerm2's Python API that injects keystrokes. The alternative,
+relaunching tabs with AskUserQuestion disabled, was rejected because it cannot be toggled
+mid-session, and live per-tab control is the main requirement.
 
-## Architecture
+## Architecture (v0.1)
 
-One shared piece of state ties everything together: the iTerm **session user-variable
-`user.autopilot`** (`"on"`/`"off"`).
+Everything keys off one piece of shared state: the iTerm session variable
+`user.autopilot`, set to "on" or "off".
 
-```
-  ⌘⌥A hotkey  ── RPC ─────────┐
-                              ├──▶  user.autopilot (per session)
-  autopilot CLI ── OSC1337 ───┘            │  daemon reads
-                                           ▼
-                                  scan → detect → press
-```
+- Hotkey: an "Invoke Script Function" binding calls the `autopilot_toggle` function that
+  the daemon registers, which flips the variable and the title marker.
+- CLI: `autopilot on` and `autopilot off` print an OSC 1337 escape that sets the same
+  variable. This works locally; SSH and tmux need escape passthrough.
+- Daemon: polls every `poll_seconds`; for each armed session it reads the screen, looks
+  for an idle 1..N option block, applies the rule, and injects the keys.
 
-- **Hotkey:** iTerm "Invoke Script Function" → `autopilot_toggle(session_id)` RPC
-  registered by the daemon → flips the variable + title marker.
-- **CLI:** `autopilot on/off` prints an `OSC 1337 SetUserVar` escape that sets the same
-  variable (works locally; SSH/tmux needs passthrough).
-- **Daemon:** polls every `poll_seconds`; for each armed session reads the screen,
-  detects idle + a `1..N` option block, applies the rule, injects keys.
+Components:
 
-### Components
+| File | Responsibility |
+|---|---|
+| `autopilot.py` | daemon: scan, detect, decide, act, RPCs, markers, log, notify, state file, panel server |
+| `autopilot_core.py` | pure standard-library logic (tested independently of iTerm) |
+| `shell/autopilot.sh` | CLI: set variables, pause, read the state file |
+| `config.json` | tunables |
+| `state.json` | written each tick; read by the CLI, panel, and hooks |
+| `paused` (file) | global freeze switch shared by the daemon and CLI |
 
-| Unit | Responsibility | Depends on |
-|---|---|---|
-| `autopilot.py` | daemon: scan/detect/decide/act, RPC, marker, log, notify, state file | `iterm2`, config |
-| `shell/autopilot.sh` | CLI: set var, pause flag, read state file for status/list/log | `state.json`, `ITERM_SESSION_ID` |
-| `config.json` | tunables (idle, rule, cooldown, denylist, notify) | — |
-| `state.json` | daemon→CLI mirror of armed tabs + global state | written each tick |
-| `paused` (file) | global master switch shared daemon↔CLI | — |
+Decision flow, per armed session per tick:
 
-### Decision flow (per armed session, per tick)
+1. Hash the screen text. If it changed, record the time and stop (not idle yet).
+2. Stop if within cooldown, if idle for less than `idle_seconds`, or if this exact prompt
+   was already handled.
+3. Find a contiguous 1..N option block; if there is none, stop.
+4. Apply the rule: binary-only presses 1 only when there are two options; always-1
+   presses 1; press-last presses the last option.
+5. If the rule declines, mark handled, log LEAVE, and stop.
+6. If the prompt text matches a destructive word, mark handled, log SKIP, notify, stop.
+7. Otherwise inject the keys, set the cooldown, log PRESS, and notify.
 
-1. Hash screen text. If changed → record time, **not idle**, stop.
-2. If within cooldown, or idle < `idle_seconds`, or this exact prompt already handled → stop.
-3. Find a contiguous `1..N` option block; none → stop.
-4. `decide(count, rule)`:
-   - `binary-only` → `1` iff count==2, else None (escalate).
-   - `always-1` → `1`; `press-last` → `count`.
-5. If choice is None → mark handled, log `LEAVE`, stop.
-6. If prompt text matches a destructive word → mark handled, log `SKIP`, notify, stop.
-7. Else inject `send_format.format(n=choice)`, set cooldown, log `PRESS`, notify.
+Safety: unarmed tabs are never read for action; the contiguous 1..N requirement guards
+against false positives; per-prompt deduplication and a per-session cooldown prevent
+double-firing; destructive prompts are escalated rather than answered; pause freezes all
+action without disarming.
 
-## Safety
+## v0.2: the Claude Code hook layer
 
-- Unarmed tabs are never read for action.
-- Contiguous-`1..N` requirement guards against false positives.
-- Per-prompt dedupe (screen hash) + per-session cooldown prevent double-fire.
-- Destructive binary prompts are escalated, not answered.
-- Master `pause` freezes all action without disarming.
-- Residual risk (documented): auto-answers happen unattended; keep judgement-heavy
-  work in unarmed tabs.
+v0.2 adds a second layer next to the keystroke daemon. Both are gated by the same per-tab
+arming and share `state.json`.
 
-## Defaults
+- The keystroke layer is unchanged. It still presses options on idle numbered menus,
+  including AskUserQuestion, which has no hook.
+- The semantic layer is a Claude Code PreToolUse hook that approves tool calls by their
+  real name and arguments (allow, deny, or ask; deny wins). It is allowlist-first, with
+  the allow list extended by tools detected on PATH and by per-project scripts. A
+  PostToolUse hook records the approvals you make by hand as learn candidates.
 
-`idle_seconds=8`, `poll_seconds=2`, `cooldown_seconds=20`, `rule=binary-only`,
-`send_format="{n}\r"`, `notify=true`, destructive denylist of 12 words.
+When the hook is installed, the keystroke layer defers Claude's permission prompts to the
+hook rather than pressing keys, so the two layers never act on the same prompt.
 
-## Out of scope (YAGNI, v1)
+Supporting pieces: presets (conservative, aggressive, yolo), a runaway guard, global and
+per-tab dry-run, an interactive token-gated toolbelt panel, attention routing
+(focus-on-skip, a per-tab attention badge, Cmd-Opt-J to jump to the next), and opt-in hook
+installation. The pure logic lives in `autopilot_core.py` and is unit-tested.
 
-Per-tab custom rules, auto-answering permission prompts vs questions differently,
-free-text answers, arrow-key navigation prompts, Linux/non-iTerm terminals.
+The semantic layer is an extra gate in front of Claude's own permission prompts, not a
+replacement for them; the v0.1 architecture and safety rules still apply.
 
-## v0.2 — Claude Code control plane
+Full design and rationale:
+[docs/superpowers/specs/2026-06-12-claude-code-control-plane-design.md](docs/superpowers/specs/2026-06-12-claude-code-control-plane-design.md)
 
-v0.2 turns the daemon into a **hands-off Claude Code control plane**: two layers, one
-brain, both gated by the same per-tab arming (`user.autopilot`) via the shared
-`state.json`.
+## Out of scope
 
-- **Keystroke layer** (v0.1, unchanged) — still presses options on idle `1..N` pickers,
-  including `AskUserQuestion` (which has no hook).
-- **Semantic layer** (new) — a Claude Code **`PreToolUse` hook** auto-approves tool calls
-  by real tool name + args (allow / deny / ask, deny wins), allowlist-first by default
-  with auto-detected dev tools + per-project scripts; a **`PostToolUse` hook** records
-  *learn-on-approve* candidates. When the hook is installed, the keystroke layer **defers**
-  Claude permission prompts to it.
-
-Supporting pieces: presets (`conservative`/`aggressive`/`yolo`), a runaway guard, global +
-per-tab dry-run, an interactive nonce-protected toolbelt panel, attention routing
-(focus-on-skip, a per-tab needs-attention badge, `⌘⌥J` jump-to-next), and opt-in hook
-install (`ITERM_AUTOPILOT_INSTALL_HOOK=1`). The pure logic lives in stdlib-only
-`autopilot_core.py` and is unit-tested.
-
-The architecture above (per-tab arming, decision flow, safety floors) all still applies;
-the semantic layer is an *additional* gate in front of Claude's own permission prompts,
-not a replacement for it.
-
-**Full design + rationale:**
-[`docs/superpowers/specs/2026-06-12-claude-code-control-plane-design.md`](docs/superpowers/specs/2026-06-12-claude-code-control-plane-design.md)
-(see §J attention, §L learn, plus presets/CLI/docs).
+Free-text answers, arrow-key navigation menus, and terminals other than iTerm2.
