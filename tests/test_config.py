@@ -33,6 +33,33 @@ def test_presets_have_three_named():
     assert set(PRESETS) == {"conservative", "aggressive", "yolo"}
 
 
+def test_presets_carry_complete_cc_policy():
+    cons = apply_preset("conservative")["cc_policy"]
+    assert cons["posture"] == "allowlist-first"
+    assert "Bash(rm -rf *)" in cons["deny"]
+    assert "Bash(git status)" in cons["allow"]
+    assert cons["ask"] == []
+
+    aggr = apply_preset("aggressive")["cc_policy"]
+    assert "Bash(*)" in aggr["allow"]
+    # destructive entries still denied even with a broad allow
+    assert "Bash(rm -rf *)" in aggr["deny"]
+    assert "Bash(sudo *)" in aggr["deny"]
+
+    yolo = apply_preset("yolo")
+    assert yolo["cc_policy"]["posture"] == "denylist-first"
+    assert yolo["answer_destructive"] is True
+    assert "Bash(rm -rf *)" in yolo["cc_policy"]["deny"]
+
+
+def test_apply_preset_returns_isolated_copy():
+    p = apply_preset("conservative")
+    p["cc_policy"]["allow"].append("Bash(pwned *)")
+    fresh = apply_preset("conservative")
+    assert "Bash(pwned *)" not in fresh["cc_policy"]["allow"]
+    assert "Bash(pwned *)" not in PRESETS["conservative"]["cc_policy"]["allow"]
+
+
 def test_should_focus_only_when_elsewhere_and_enabled():
     assert should_focus("A", "B", True) is True      # on a different tab, enabled
     assert should_focus("B", "B", True) is False     # already on the target tab

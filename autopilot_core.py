@@ -3,6 +3,7 @@
 Shared by the daemon (iTerm bundled Python), the Claude Code hooks (system python3),
 and the tests. Keep this module dependency-free so every runtime can import it.
 """
+import copy
 import fnmatch
 import json
 import os
@@ -313,25 +314,58 @@ def validate_config(cfg, defaults):
     return clean, errors
 
 
+# Curated cc_policy lists shared across presets (mirror the daemon DEFAULTS).
+_PRESET_ALLOW = [
+    "Bash(git status)", "Bash(git diff)", "Bash(git log *)",
+    "Bash(git add *)", "Bash(git commit *)", "Bash(ls *)",
+    "Bash(cat *)", "Read(./**)", "Edit(./src/**)",
+]
+_PRESET_DENY = [
+    "Bash(sudo *)", "Bash(rm -rf *)", "Bash(git push *)",
+    "Bash(curl *)", "Bash(wget *)", "Read(.env)",
+    "Read(~/.ssh/**)", "Edit(.env)",
+]
+
 PRESETS = {
     "conservative": {
         "rule": "binary-only", "answer_destructive": False,
-        "cc_policy": {"posture": "allowlist-first"},
+        "cc_policy": {
+            "posture": "allowlist-first",
+            "allow": list(_PRESET_ALLOW),
+            "deny": list(_PRESET_DENY),
+            "ask": [],
+        },
     },
     "aggressive": {
         "rule": "always-1", "answer_destructive": False,
-        "cc_policy": {"posture": "allowlist-first"},
+        "cc_policy": {
+            "posture": "allowlist-first",
+            "allow": list(_PRESET_ALLOW) + ["Bash(*)"],
+            "deny": list(_PRESET_DENY),
+            "ask": [],
+        },
     },
     "yolo": {
         "rule": "always-1", "answer_destructive": True,
-        "cc_policy": {"posture": "denylist-first"},
+        "cc_policy": {
+            "posture": "denylist-first",
+            "allow": [],
+            "deny": list(_PRESET_DENY),
+            "ask": [],
+        },
     },
 }
 
 
 def apply_preset(name):
-    """Return a config-updates dict for a named preset, or {} if unknown."""
-    return dict(PRESETS.get(name, {}))
+    """Return a config-updates dict for a named preset, or {} if unknown.
+
+    The result is a deep copy so callers that mutate nested lists (e.g.
+    ``cc_policy['allow']``) cannot corrupt the module-level PRESETS.
+    """
+    if name not in PRESETS:
+        return {}
+    return copy.deepcopy(PRESETS[name])
 
 
 # ── attention routing decision (pure) ─────────────────────────────
