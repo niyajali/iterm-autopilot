@@ -18,6 +18,14 @@ def test_package_json_scripts():
     assert "Bash(npm run build)" in pats
 
 
+def test_package_json_scripts_skip_deploy():
+    # a 'deploy' npm script must NOT be auto-allowed (parity with Makefile target skip)
+    files = {"package.json": json.dumps({"scripts": {"deploy": "...", "test": "vitest"}})}
+    pats = project_tools("/proj", read=make_reader(files))
+    assert "Bash(pnpm run test)" in pats
+    assert not any("deploy" in p for p in pats)
+
+
 def test_cargo_present():
     pats = project_tools("/proj", read=make_reader({"Cargo.toml": "[package]"}))
     assert "Bash(cargo test)" in pats

@@ -246,6 +246,8 @@ def project_tools(cwd, read=None):
         try:
             scripts = (json.loads(pj).get("scripts") or {})
             for name in scripts:
+                if name.lower() in _SKIP_TARGETS:
+                    continue  # never auto-allow deploy/release/publish/push scripts
                 pats += [f"Bash(pnpm run {name})", f"Bash(yarn {name})",
                          f"Bash(npm run {name})"]
         except Exception:
