@@ -4,6 +4,7 @@ Shared by the daemon (iTerm bundled Python), the Claude Code hooks (system pytho
 and the tests. Keep this module dependency-free so every runtime can import it.
 """
 import fnmatch
+import json
 import os
 import re
 import shutil
@@ -222,3 +223,44 @@ def detect_tools(path_env=None, exists=None):
         else:
             out[tool] = [f"Bash({tool})"]
     return out
+
+
+# ── per-project tool detection (only commands that exist in cwd) ──
+_SKIP_TARGETS = {"deploy", "release", "publish", "push"}
+
+
+def project_tools(cwd, read=None):
+    """Parse project manifests in `cwd` and return allow-patterns for commands that
+    actually exist there. `read(path) -> str | None` is injectable for tests."""
+    if read is None:
+        def read(path):
+            try:
+                with open(path) as f:
+                    return f.read()
+            except Exception:
+                return None
+
+    pats = []
+    pj = read(os.path.join(cwd, "package.json"))
+    if pj:
+        try:
+            scripts = (json.loads(pj).get("scripts") or {})
+            for name in scripts:
+                pats += [f"Bash(pnpm run {name})", f"Bash(yarn {name})",
+                         f"Bash(npm run {name})"]
+        except Exception:
+            pass
+    if read(os.path.join(cwd, "Cargo.toml")) is not None:
+        pats += [f"Bash(cargo {s})" for s in ("build", "test", "check", "clippy", "run", "fmt")]
+    mk = read(os.path.join(cwd, "Makefile"))
+    if mk:
+        for m in re.finditer(r"(?m)^([A-Za-z0-9_./-]+):", mk):
+            tgt = m.group(1)
+            if tgt.lower() in _SKIP_TARGETS:
+                continue
+            pats.append(f"Bash(make {tgt})")
+    if (read(os.path.join(cwd, "build.gradle")) is not None
+            or read(os.path.join(cwd, "build.gradle.kts")) is not None):
+        for s in ("build", "test", "check", "assemble"):
+            pats += [f"Bash(gradle {s})", f"Bash(./gradlew {s})"]
+    return pats
