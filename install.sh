@@ -170,7 +170,7 @@ PY
 else
   say ""
   say "  (optional) semantic auto-approval for Claude Code is OFF."
-  say "      Re-run with:  ITERM_AUTOPILOT_INSTALL_HOOK=1 ./install.sh   to enable it."
+  say "      Re-run with:  ITERM_AUTOPILOT_INSTALL_HOOK=1 ./install.sh   to enable semantic Claude Code auto-approval."
 fi
 
 say ""
@@ -179,5 +179,9 @@ say "  • Hotkey (arm/disarm): iTerm2 → Settings → Keys → Key Bindings �
 say "      ⌘⌥A  → Action 'Invoke Script Function', value: autopilot_toggle(session_id: id)"
 say "  • Hotkey (answer-all ⚡, optional): bind another shortcut, e.g."
 say "      ⌘⌥⇧A → Action 'Invoke Script Function', value: autopilot_toggle_all(session_id: id)"
+say "  • Hotkey (toggle dry-run for this tab, optional):"
+say "      ⌘⌥D  → Action 'Invoke Script Function', value: autopilot_toggle_dry(session_id: id)"
+say "  • Hotkey (jump to next tab needing attention, optional):"
+say "      ⌘⌥J  → Action 'Invoke Script Function', value: autopilot_focus_next(session_id: id)"
 say "  • Restart iTerm2 (loads the AutoLaunch daemon)."
 say "  • Then in any tab:  autopilot on   (or ⌘⌥A)   ·   autopilot all on   (or ⌘⌥⇧A) for ⚡"
