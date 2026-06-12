@@ -173,6 +173,7 @@ async def focus_session(app, sess):
     """Select the tab/window owning `sess` and request attention — used when a tab
     needs the human and they're on a different tab."""
     try:
+        # NOTE: confirm async_activate kwargs against the installed iterm2 API version.
         await sess.async_activate(select_tab=True, order_window_front=True)
     except Exception:
         pass
@@ -332,15 +333,17 @@ class Autopilot:
         await notify(self.cfg, "Autopilot answered", f"{verb} {choice}: {q}")
 
     async def maybe_focus(self, sess):
-        if not self.cfg.get("focus_on_skip", True):
+        enabled = self.cfg.get("focus_on_skip", True)
+        if not enabled:
             return
         try:
             win = self.app.current_terminal_window
-            focused = win.current_tab.current_session.session_id if win and \
-                win.current_tab and win.current_tab.current_session else None
+            focused = (win.current_tab.current_session.session_id
+                       if win and win.current_tab and win.current_tab.current_session
+                       else None)
         except Exception:
             focused = None
-        if should_focus(focused, sess.session_id, self.cfg.get("focus_on_skip", True)):
+        if should_focus(focused, sess.session_id, enabled):
             await focus_session(self.app, sess)
 
     def write_state(self, snapshot):

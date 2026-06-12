@@ -1,4 +1,4 @@
-from autopilot_core import apply_preset, PRESETS, should_focus, validate_config
+from autopilot_core import PRESETS, apply_preset, should_focus, validate_config
 
 DEFAULTS = {"idle_seconds": 8, "rule": "binary-only", "notify": True}
 
