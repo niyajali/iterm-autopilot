@@ -55,16 +55,17 @@ _ap_status() {
   python3 - "$state" "$(_ap_uuid)" <<'PY'
 import json, sys
 state = json.load(open(sys.argv[1])); uuid = sys.argv[2]
-armed = state.get("armed", [])
-me = next((a for a in armed if a["id"] == uuid), None)
+glob = state.get("global", {})
+tabs = state.get("tabs", {})
+me = tabs.get(uuid)
 print("global  :", "PAUSED" if state.get("paused") else "active",
-      "| rule:", state.get("rule"),
-      "| answer-destructive:", "ON" if state.get("answer_destructive") else "off")
+      "| rule:", glob.get("rule"),
+      "| answer-destructive:", "ON" if glob.get("answer_destructive") else "off")
 if me:
     print("this tab:", "ARMED 🤖" + ("⚡ (answers destructive)" if me.get("all") else ""))
 else:
     print("this tab: disarmed")
-print("armed   :", len(armed), "tab(s)")
+print("armed   :", len(tabs), "tab(s)")
 PY
 }
 
@@ -74,10 +75,10 @@ _ap_list() {
   python3 - "$state" <<'PY'
 import json, sys
 state = json.load(open(sys.argv[1]))
-armed = state.get("armed", [])
-for a in armed:
-    print(" 🤖" + ("⚡" if a.get("all") else ""), a.get("name") or a["id"][:8])
-if not armed:
+tabs = state.get("tabs", {})
+for sid, t in tabs.items():
+    print(" 🤖" + ("⚡" if t.get("all") else ""), t.get("name") or sid[:8])
+if not tabs:
     print("(no armed tabs)")
 PY
 }

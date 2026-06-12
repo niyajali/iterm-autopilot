@@ -85,6 +85,92 @@ else
   say  "      → iTerm2 → Settings → General → Magic → ✅ Enable Python API"
 fi
 
+# 6) OPT-IN: wire the Claude Code semantic auto-approval hooks into ~/.claude/settings.json.
+#    Gated on ITERM_AUTOPILOT_INSTALL_HOOK=1 so we never touch CC config unasked.
+if [ "${ITERM_AUTOPILOT_INSTALL_HOOK:-}" = "1" ]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    warn "python3 not found — cannot install Claude Code hooks; skipping"
+  else
+    CC_SETTINGS="$HOME/.claude/settings.json"
+    mkdir -p "$HOME/.claude"
+    PRE_HOOK="$SRC/hooks/cc_autopilot.py"
+    POST_HOOK="$SRC/hooks/cc_learn.py"
+    HOOKS_DIR="$SRC/hooks"
+    if ITERM_PRE="$PRE_HOOK" ITERM_POST="$POST_HOOK" ITERM_HOOKS_DIR="$HOOKS_DIR" \
+       ITERM_CC_SETTINGS="$CC_SETTINGS" python3 - <<'PY'
+import json, os, sys
+
+path = os.environ["ITERM_CC_SETTINGS"]
+pre = os.environ["ITERM_PRE"]
+post = os.environ["ITERM_POST"]
+hooks_dir = os.environ["ITERM_HOOKS_DIR"]
+
+# Load existing settings (tolerate missing / empty / invalid-empty file).
+obj = {}
+if os.path.exists(path):
+    try:
+        with open(path) as f:
+            txt = f.read().strip()
+        obj = json.loads(txt) if txt else {}
+    except (ValueError, OSError):
+        obj = {}
+if not isinstance(obj, dict):
+    obj = {}
+
+hooks = obj.setdefault("hooks", {})
+if not isinstance(hooks, dict):
+    hooks = obj["hooks"] = {}
+
+
+def is_ours(entry):
+    # Dedupe by any inner hook command referencing our hooks dir / project name.
+    if not isinstance(entry, dict):
+        return False
+    for h in entry.get("hooks", []):
+        if not isinstance(h, dict):
+            continue
+        cmd = h.get("command", "")
+        if isinstance(cmd, str) and (hooks_dir in cmd or "iterm-autopilot" in cmd):
+            return True
+    return False
+
+
+def install(event, script):
+    lst = hooks.get(event)
+    if not isinstance(lst, list):
+        lst = []
+    # Strip any prior iterm-autopilot entries (idempotent re-run).
+    lst = [e for e in lst if not is_ours(e)]
+    lst.append({
+        "matcher": "*",
+        "hooks": [{"type": "command", "command": script}],
+    })
+    hooks[event] = lst
+
+
+install("PreToolUse", pre)
+install("PostToolUse", post)
+
+with open(path, "w") as f:
+    json.dump(obj, f, indent=2)
+    f.write("\n")
+
+print("PreToolUse  -> " + pre)
+print("PostToolUse -> " + post)
+PY
+    then
+      ok "Claude Code hooks merged into $CC_SETTINGS"
+      ok "semantic auto-approval enabled (PreToolUse + PostToolUse)"
+    else
+      warn "failed to merge Claude Code hooks into $CC_SETTINGS"
+    fi
+  fi
+else
+  say ""
+  say "  (optional) semantic auto-approval for Claude Code is OFF."
+  say "      Re-run with:  ITERM_AUTOPILOT_INSTALL_HOOK=1 ./install.sh   to enable it."
+fi
+
 say ""
 say "Finish up:"
 say "  • Hotkey (arm/disarm): iTerm2 → Settings → Keys → Key Bindings → +"
