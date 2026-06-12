@@ -1,6 +1,10 @@
 from autopilot_core import (
-    find_options, decide, extract_question, is_destructive, strip_markers,
+    decide,
+    extract_question,
+    find_options,
+    is_destructive,
     looks_like_cc_permission,
+    strip_markers,
 )
 
 

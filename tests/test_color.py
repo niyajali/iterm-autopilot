@@ -1,4 +1,4 @@
-from autopilot_core import hex_to_rgb, _color_knob_to_hex
+from autopilot_core import _color_knob_to_hex, hex_to_rgb
 
 
 def test_hex_to_rgb_valid():
