@@ -159,9 +159,12 @@ def _match_one(tool_name, target, rule):
     if inner is None:
         return True  # tool-wide rule (e.g. "Read")
     if "/" in inner or inner.startswith((".", "~")):
-        # path-style pattern: fnmatch handles ** loosely (pragmatic subset)
-        pat = inner.lstrip("./").replace("~", os.path.expanduser("~"))
-        tgt = (target or "").lstrip("./")
+        # path-style pattern: fnmatch handles ** loosely (pragmatic subset).
+        # removeprefix (not lstrip) so we strip only a literal "./" — lstrip treats
+        # its arg as a char SET and would eat leading "/" of absolute paths and the
+        # "." of dotfiles like .env (widening allow / weakening deny).
+        pat = inner.removeprefix("./").replace("~", os.path.expanduser("~"))
+        tgt = (target or "").removeprefix("./")
         return fnmatch.fnmatch(tgt, pat) or fnmatch.fnmatch(target or "", inner)
     return bool(_inner_to_regex(inner).match(target or ""))
 

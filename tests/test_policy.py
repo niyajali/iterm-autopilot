@@ -43,3 +43,19 @@ def test_file_tool_path_match():
 def test_tool_wide_rule_no_parens():
     policy = {"posture": "allowlist-first", "allow": ["Read"], "deny": []}
     assert match_policy("Read", {"file_path": "anything"}, policy)[0] == "allow"
+
+
+def test_ask_runs_between_deny_and_allow():
+    policy = {"posture": "allowlist-first",
+              "ask": ["Bash(git push *)"], "allow": ["Bash(*)"],
+              "deny": ["Bash(sudo *)"]}
+    assert match_policy("Bash", {"command": "git push origin"}, policy)[0] == "ask"
+    assert match_policy("Bash", {"command": "sudo apt"}, policy)[0] == "deny"
+
+
+def test_dotfile_deny_is_exact_not_substring():
+    # regression: lstrip('./') turned the deny rule '.env' into 'env', so a file
+    # literally named 'env' was wrongly denied. removeprefix('./') preserves the dot.
+    policy = {"posture": "allowlist-first", "allow": [], "deny": ["Read(.env)"]}
+    assert match_policy("Read", {"file_path": ".env"}, policy)[0] == "deny"
+    assert match_policy("Read", {"file_path": "env"}, policy)[0] is None
