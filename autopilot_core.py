@@ -18,8 +18,8 @@ def find_options(lines):
     downward (allowing one blank line between). Anchoring on the last `1.` ignores
     stray numbered text in a command/preview shown ABOVE the prompt."""
     one_idx = None
-    for i, l in enumerate(lines):
-        m = OPTION_RE.match(l)
+    for i, line in enumerate(lines):
+        m = OPTION_RE.match(line)
         if m and int(m.group(1)) == 1:
             one_idx = i
     if one_idx is None:
