@@ -12,5 +12,5 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install --upgrade pip pytest ruff
-      - run: ruff check autopilot_core.py hooks tests
+      - run: ruff check autopilot_core.py panel.py hooks tests
       - run: python -m pytest -q
