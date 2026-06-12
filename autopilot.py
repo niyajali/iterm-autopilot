@@ -21,6 +21,7 @@ import asyncio
 import json
 import os
 import secrets
+import shutil
 import time
 
 import iterm2
@@ -48,6 +49,7 @@ STATE_PATH = os.path.join(CONFIG_DIR, "state.json")
 PAUSE_PATH = os.path.join(CONFIG_DIR, "paused")
 DASHBOARD_PATH = os.path.join(CONFIG_DIR, "dashboard.html")
 LEARN_PATH = os.path.join(CONFIG_DIR, "learn.json")
+RESCAN_PATH = os.path.join(CONFIG_DIR, "rescan")
 
 # Mirrors autopilot_core._VALID_RULES; used to validate per-tab rule overrides
 # without importing a private name (keeps the import block stable).
@@ -165,15 +167,37 @@ def read_learn_candidates():
         return []
 
 
-async def notify(cfg, title, msg):
+async def notify(cfg, title, msg, sound=None):
     if not cfg.get("notify"):
         return
     msg = msg.replace('"', "'")[:180]
     title = title.replace('"', "'")
+    # Prefer terminal-notifier when installed (richer, supports grouping); best-effort —
+    # any failure falls through to the osascript path below.
+    # NOTE: a future enhancement could add -execute to POST /activate (click-to-focus).
     try:
+        tn = shutil.which("terminal-notifier")
+    except Exception:
+        tn = None
+    if tn:
+        try:
+            args = [tn, "-title", title, "-message", msg,
+                    "-group", "com.iterm-autopilot"]
+            if sound:
+                args += ["-sound", "Funk"]
+            p = await asyncio.create_subprocess_exec(
+                *args,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            await p.wait()
+            return
+        except Exception:
+            pass  # fall back to osascript
+    try:
+        cmd = f'display notification "{msg}" with title "{title}"'
+        if sound:
+            cmd += ' sound name "Funk"'
         p = await asyncio.create_subprocess_exec(
-            "osascript", "-e",
-            f'display notification "{msg}" with title "{title}"',
+            "osascript", "-e", cmd,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         await p.wait()
     except Exception:
@@ -279,10 +303,20 @@ class Autopilot:
     def st(self, sid):
         return self.s.setdefault(sid, {
             "hash": None, "last_change": 0.0,
-            "cooldown_until": 0.0, "handled": None})
+            "cooldown_until": 0.0, "handled": None, "attention": 0})
 
     async def tick(self):
         self.cfg = load_config()  # reload so knob/config edits take effect live
+        # CLI 'autopilot rescan' drops a trigger file; re-probe PATH for dev tools.
+        if os.path.exists(RESCAN_PATH):
+            try:
+                self.detected = detect_tools()
+            except Exception:
+                pass
+            try:
+                os.remove(RESCAN_PATH)
+            except Exception:
+                pass
         paused = os.path.exists(PAUSE_PATH)
         glob_all = bool(self.cfg.get("answer_destructive"))
         glob_rule = self.cfg["rule"]
@@ -341,14 +375,19 @@ class Autopilot:
                 self.s.pop(sid, None)
                 continue
             name = await session_name(sess)
+            attention = self.st(sid)["attention"]
             snapshot["tabs"][sid] = {
                 "armed": True,
                 "all": eff_all,
                 "dry_run": tab_dry,
                 "rule": tab_rule_raw if tab_rule_raw in _VALID_RULES else "",
-                "needs_attention": 0,
+                "needs_attention": attention,
                 "name": name,
             }
+            try:
+                await sess.async_set_variable("user.autopilot_badge", str(attention))
+            except Exception:
+                pass
             if not paused:
                 await self.evaluate(sess, now, eff_all, eff_rule)
         self.write_state(snapshot)
@@ -390,6 +429,7 @@ class Autopilot:
         if st["hash"] != h:
             st["hash"] = h
             st["last_change"] = now
+            st["attention"] = 0  # human acted / output moved on
             return
         if now < st["cooldown_until"]:
             return
@@ -404,6 +444,7 @@ class Autopilot:
         # still fall through to normal handling below.
         if self.cfg.get("cc_hook_enabled") and looks_like_cc_permission(lines):
             st["handled"] = h
+            st["attention"] += 1
             log(f"DEFER-cc sid={sid[:8]}")
             await self.maybe_focus(sess)
             return
@@ -427,16 +468,19 @@ class Autopilot:
 
         if choice is None:
             st["handled"] = h
+            st["attention"] += 1
             log(f"LEAVE   ({count} opts) [{q}]  sid={sid[:8]}")
             await self.maybe_focus(sess)
             return
         destructive = is_destructive(text, self.cfg["destructive_words"])
         if destructive and not eff_all:
             st["handled"] = h
+            st["attention"] += 1
             log(f"SKIP-destructive ({count} opts) [{q}]  sid={sid[:8]}")
             await self.maybe_focus(sess)
             await notify(self.cfg, "Autopilot needs you",
-                         f"Skipped a destructive prompt: {q}")
+                         f"Skipped a destructive prompt: {q}",
+                         sound=self.cfg.get("sound_on_destructive", True))
             return
 
         seq = self.cfg["send_format"].format(n=choice)
@@ -450,7 +494,8 @@ class Autopilot:
         tag = "PRESS⚡" if destructive else "PRESS "  # ⚡ = answered a destructive prompt
         log(f"{tag} {choice} ({count} opts) [{q}]  sid={sid[:8]}")
         verb = "Pressed (destructive!)" if destructive else "Pressed"
-        await notify(self.cfg, "Autopilot answered", f"{verb} {choice}: {q}")
+        await notify(self.cfg, "Autopilot answered", f"{verb} {choice}: {q}",
+                     sound=(self.cfg.get("sound_on_destructive", True) if destructive else None))
 
     async def maybe_focus(self, sess):
         enabled = self.cfg.get("focus_on_skip", True)
@@ -801,6 +846,17 @@ async def main(connection):
     except Exception as e:
         log(f"answer-all RPC register failed: {e}")
 
+    # Hotkey: ⌘⌥D → toggle this tab's dry-run override (user.autopilot_dryrun).
+    @iterm2.RPC
+    async def autopilot_toggle_dry(session_id):
+        newv = await toggle_var(app, session_id, "user.autopilot_dryrun")
+        log(f"dry-run {newv} sid={(session_id or '')[:8]}")
+    try:
+        await autopilot_toggle_dry.async_register(connection)
+        log("registered toggle-dry hotkey RPC")
+    except Exception as e:
+        log(f"toggle-dry RPC register failed: {e}")
+
     # Status bar component (settings knobs + click-to-toggle) — non-fatal.
     try:
         await register_statusbar(connection, app, cfg)
@@ -812,6 +868,27 @@ async def main(connection):
     # Sharing it is what makes a panel POST /rescan affect the state.json the loop
     # writes (ap.detected is read by tick()).
     ap = Autopilot(app)
+
+    # Hotkey: ⌘⌥J → jump to the next armed tab that needs attention (wraps around).
+    # Defined AFTER `ap` so it can read the live attention counts the tick loop maintains.
+    @iterm2.RPC
+    async def autopilot_focus_next(session_id):
+        try:
+            sessions = all_sessions(app)
+            ids = [s.session_id for s in sessions]
+            start = ids.index(session_id) + 1 if session_id in ids else 0
+            ordered = sessions[start:] + sessions[:start]
+            for s in ordered:
+                if ap.s.get(s.session_id, {}).get("attention", 0) > 0:
+                    await focus_session(app, s)
+                    return
+        except Exception as e:
+            log(f"focus-next error: {e}")
+    try:
+        await autopilot_focus_next.async_register(connection)
+        log("registered focus-next hotkey RPC")
+    except Exception as e:
+        log(f"focus-next RPC register failed: {e}")
 
     # Toolbelt dashboard — served over localhost http; non-fatal.
     # NOTE: _dash_server is held in this long-lived scope so it isn't garbage-collected.
