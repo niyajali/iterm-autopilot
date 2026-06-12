@@ -1,5 +1,6 @@
 from autopilot_core import (
     find_options, decide, extract_question, is_destructive, strip_markers,
+    looks_like_cc_permission,
 )
 
 
@@ -38,3 +39,14 @@ def test_is_destructive_matches_word():
 def test_strip_markers_removes_known_prefixes():
     assert strip_markers("🤖⚡ my-tab", ("🤖", "⚡")) == "my-tab"
     assert strip_markers("plain", ("🤖", "⚡")) == "plain"
+
+
+def test_permission_prompt_detected():
+    lines = ["Do you want to proceed?", "1. Yes", "2. Yes, and don't ask again",
+             "3. No, and tell Claude what to do differently"]
+    assert looks_like_cc_permission(lines) is True
+
+
+def test_askuserquestion_not_flagged():
+    lines = ["Which database should we use?", "1. Postgres", "2. SQLite", "3. MySQL"]
+    assert looks_like_cc_permission(lines) is False

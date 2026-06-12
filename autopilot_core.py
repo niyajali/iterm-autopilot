@@ -264,3 +264,20 @@ def project_tools(cwd, read=None):
         for s in ("build", "test", "check", "assemble"):
             pats += [f"Bash(gradle {s})", f"Bash(./gradlew {s})"]
     return pats
+
+
+# ── layer coordination: is this a Claude Code *permission* prompt? ─
+_CC_PERMISSION_TELLS = (
+    "don't ask again",
+    "do you want to proceed",
+    "tell claude what to do",
+    "no, and tell claude",
+)
+
+
+def looks_like_cc_permission(lines):
+    """Heuristic: True when the screen looks like a Claude Code permission prompt
+    (which the hook owns) rather than an AskUserQuestion picker (which keystrokes
+    answer). Conservative — tuned so false positives defer to the hook/human."""
+    text = "\n".join(lines).lower()
+    return any(tell in text for tell in _CC_PERMISSION_TELLS)
