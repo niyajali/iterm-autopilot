@@ -3,6 +3,8 @@
 Shared by the daemon (iTerm bundled Python), the Claude Code hooks (system python3),
 and the tests. Keep this module dependency-free so every runtime can import it.
 """
+import fnmatch
+import os
 import re
 
 # ── prompt detection ──────────────────────────────────────────────
@@ -115,3 +117,69 @@ def _color_knob_to_hex(v):
     except Exception:
         pass
     return None
+
+
+# ── semantic policy matching (Claude Code tool approval) ──────────
+_RULE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\((.*)\)$")
+
+
+def _parse_rule(rule):
+    """'Bash(npm *)' -> ('Bash', 'npm *'); 'Read' -> ('Read', None)."""
+    m = _RULE_RE.match(rule)
+    if m:
+        return m.group(1), m.group(2)
+    return rule, None
+
+
+def _inner_to_regex(inner):
+    """Compile a rule inner-pattern to a full-match regex.
+    ':*' is treated as ' *'. '*' matches any run of chars (incl. spaces). A literal
+    space before '*' therefore enforces a word boundary: 'ls *' won't match 'lsof'."""
+    inner = inner.replace(":*", " *")
+    esc = re.escape(inner).replace(r"\*", ".*")
+    return re.compile("^" + esc + "$")
+
+
+def _target_for(tool_name, tool_input):
+    """The string a rule's inner-pattern is matched against, per tool family."""
+    ti = tool_input or {}
+    if tool_name in ("Bash", "PowerShell"):
+        return ti.get("command", "")
+    if tool_name in ("Read", "Edit", "Write"):
+        return ti.get("file_path", ti.get("path", ""))
+    if tool_name == "WebFetch":
+        return ti.get("url", ti.get("domain", ""))
+    return ""
+
+
+def _match_one(tool_name, target, rule):
+    rtool, inner = _parse_rule(rule)
+    if rtool != tool_name:
+        return False
+    if inner is None:
+        return True  # tool-wide rule (e.g. "Read")
+    if "/" in inner or inner.startswith((".", "~")):
+        # path-style pattern: fnmatch handles ** loosely (pragmatic subset)
+        pat = inner.lstrip("./").replace("~", os.path.expanduser("~"))
+        tgt = (target or "").lstrip("./")
+        return fnmatch.fnmatch(tgt, pat) or fnmatch.fnmatch(target or "", inner)
+    return bool(_inner_to_regex(inner).match(target or ""))
+
+
+def match_policy(tool_name, tool_input, policy):
+    """Return (decision, reason) where decision is 'allow' | 'deny' | 'ask' | None.
+    deny is evaluated first (most restrictive). On an allowlist-first miss the decision
+    is None (defer to the human); denylist-first auto-allows an unmatched call."""
+    target = _target_for(tool_name, tool_input)
+    for rule in policy.get("deny", []):
+        if _match_one(tool_name, target, rule):
+            return ("deny", f"deny: {rule}")
+    for rule in policy.get("ask", []):
+        if _match_one(tool_name, target, rule):
+            return ("ask", f"ask: {rule}")
+    for rule in policy.get("allow", []):
+        if _match_one(tool_name, target, rule):
+            return ("allow", f"allow: {rule}")
+    if policy.get("posture") == "denylist-first":
+        return ("allow", "denylist-first default")
+    return (None, "no match")
